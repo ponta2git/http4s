@@ -17,6 +17,7 @@
 package org.http4s.ember.server.internal
 
 import cats._
+import cats.data.Kleisli
 import cats.effect._
 import cats.effect.kernel.Resource
 import cats.effect.syntax.all._
@@ -211,6 +212,15 @@ private[server] object ServerHelpers extends ServerHelpersPlatform {
     val h2FrameSettings = H2Frame.Settings.ConnectionSettings.default
       .copy(maxHeaderListSize = Some(H2Frame.Settings.SettingsMaxHeaderListSize(maxHeaderSize)))
 
+    def http2App(socket: Socket[F]): HttpApp[F] = Kleisli { request =>
+      val requestVault = if (createRequestVault) mkRequestVault(socket) else Vault.empty.pure[F]
+      requestVault.flatMap { vault =>
+        // Preserve H2 stream/trailer attributes while adding the same transport
+        // identity and TLS session metadata supplied to HTTP/1 applications.
+        httpApp.run(request.withAttributes(request.attributes ++ vault))
+      }
+    }
+
     val streams: Stream[F, Stream[F, Nothing]] = server
       .interruptWhen(shutdown.signal.attempt)
       .map { connect =>
@@ -229,7 +239,7 @@ private[server] object ServerHelpers extends ServerHelpersPlatform {
                       H2Server
                         .fromSocket[F](
                           socket,
-                          httpApp,
+                          http2App(socket),
                           requestHeaderReceiveTimeout,
                           idleTimeout,
                           h2FrameSettings,
@@ -288,7 +298,7 @@ private[server] object ServerHelpers extends ServerHelpersPlatform {
                           .resource(
                             H2Server.fromSocket[F](
                               socket,
-                              httpApp,
+                              http2App(socket),
                               requestHeaderReceiveTimeout,
                               idleTimeout,
                               h2FrameSettings,

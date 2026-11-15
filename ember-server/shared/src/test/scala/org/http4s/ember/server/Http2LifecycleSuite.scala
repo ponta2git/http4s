@@ -32,6 +32,31 @@ import java.nio.charset.StandardCharsets.UTF_8
 import scala.concurrent.duration._
 
 class Http2LifecycleSuite extends Http4sSuite {
+  test("HTTP/2 requests retain socket connection info and stream attributes") {
+    for {
+      observed <- Deferred[IO, Request[IO]]
+      app = Kleisli[IO, Request[IO], Response[IO]](request =>
+        observed.complete(request).as(Response[IO]().withEntity("ok"))
+      )
+      _ <- withServer(app, 1.second) { (peer, _, _) =>
+        for {
+          _ <- peer.get(1, "/connection")
+          body <- peer.body(1).timeout(3.seconds)
+          request <- observed.get
+        } yield {
+          assertEquals(body, "ok")
+          assertEquals(request.remoteAddr, Some(ip"127.0.0.1"))
+          assertEquals(request.serverAddr, Some(ip"127.0.0.1"))
+          assertEquals(request.isSecure, Some(false))
+          assertEquals(
+            request.attributes.lookup(org.http4s.ember.core.h2.H2Keys.StreamIdentifier),
+            Some(1),
+          )
+        }
+      }
+    } yield ()
+  }
+
   List(
     "concurrency limit" -> List(3 -> 256),
     "header table shrink" -> List(1 -> 0),
