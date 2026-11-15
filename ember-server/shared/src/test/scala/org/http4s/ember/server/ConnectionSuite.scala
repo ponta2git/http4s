@@ -131,6 +131,24 @@ class ConnectionSuite extends Http4sSuite {
     } yield assertEquals(chunk, None)
   }
 
+  List(
+    "missing" -> "",
+    "duplicate" -> "Host: localhost\r\nHost: localhost\r\n",
+    "invalid" -> "Host: user@localhost\r\n",
+  ).foreach { case (description, headers) =>
+    fixture().test(s"reject $description Host with 400 and close the connection") { client =>
+      val request = Stream.emit(s"GET / HTTP/1.1\r\n$headers\r\n")
+      for {
+        _ <- client.writes(fs2.text.utf8.encode(request))
+        response <- client.responsePrelude
+        next <- client.readChunk
+      } yield {
+        assertEquals(response.status, Status.BadRequest)
+        assertEquals(next, None)
+      }
+    }
+  }
+
   fixture(idleTimeout = 1.seconds)
     .test("read timeout during header terminates connection with no response") { client =>
       val request = GET(uri"http://localhost:9000/close")
@@ -144,6 +162,7 @@ class ConnectionSuite extends Http4sSuite {
     client =>
       val request = Stream(
         "POST /echo HTTP/1.1\r\n",
+        "Host: localhost\r\n",
         "Accept: text/plain\r\n",
         "Content-Length: 100\r\n\r\n",
         "less than 100 bytes",
@@ -168,6 +187,7 @@ class ConnectionSuite extends Http4sSuite {
     client =>
       val request = Stream(
         "POST /unread HTTP/1.1\r\n",
+        "Host: localhost\r\n",
         "Accept: text/plain\r\n",
         "Content-Length: 100\r\n\r\n",
         "not enough bytes",

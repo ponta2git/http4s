@@ -57,16 +57,22 @@ class RequestSplittingSuite extends Http4sSuite {
         path = Uri.Path.Root,
       )
     )
-    attack(req).map(_.status).assertEquals(Status.Ok)
+    attack(req)
+      .intercept[Parser.HeaderP.ParseHeadersError]
+      .map(error => assertEquals(error.cause, Parser.HeaderP.InvalidHost))
   }
 
   test("Prevent request splitting attacks on field name") {
-    val req = Request[IO]().putHeaders(Header.Raw(ci"Fine:\r\nEvil:true\r\n", "oops"))
+    val req = Request[IO]()
+      .putHeaders("Host" -> "localhost")
+      .putHeaders(Header.Raw(ci"Fine:\r\nEvil:true\r\n", "oops"))
     attack(req).map(_.status).assertEquals(Status.Ok)
   }
 
   test("Prevent request splitting attacks on field value") {
-    val req = Request[IO]().putHeaders(Header.Raw(ci"X-Carrier", "\r\nEvil:true\r\n"))
+    val req = Request[IO]()
+      .putHeaders("Host" -> "localhost")
+      .putHeaders(Header.Raw(ci"X-Carrier", "\r\nEvil:true\r\n"))
     attack(req).map(_.status).assertEquals(Status.Ok)
   }
 }

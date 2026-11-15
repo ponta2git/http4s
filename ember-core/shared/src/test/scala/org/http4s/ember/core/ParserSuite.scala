@@ -132,10 +132,15 @@ class ParserSuite extends Http4sSuite {
     val raw =
       """POST /foo HTTP/1.1
       |Content-Length: 11
+      |Host: localhost
       |Content-Type: text/plain; charset=UTF-8
       |
       |Entity Here""".stripMargin
-    val expected = Request[IO](Method.POST, uri"/foo")
+    val expected = Request[IO](
+      Method.POST,
+      uri"/foo",
+      headers = Headers(org.http4s.headers.Host("localhost")),
+    )
       .withEntity("Entity Here")
 
     val result = Helpers.parseRequestRig[IO](raw)
@@ -240,8 +245,8 @@ class ParserSuite extends Http4sSuite {
   test("Parser.Request.parser should parse two requests in a row") {
     val reqS =
       Stream(
-        "GET /foo HTTP/1.1\r\n",
-        "Accept: text/plain\r\n\r\nGET /foo HTTP/1.1\r\n",
+        "GET /foo HTTP/1.1\r\nHost: localhost\r\n",
+        "Accept: text/plain\r\n\r\nGET /foo HTTP/1.1\r\nHost: localhost\r\n",
         "Accept: text/plain\r\n\r\n",
       )
     val byteStream: Stream[IO, Byte] = reqS
@@ -277,7 +282,7 @@ class ParserSuite extends Http4sSuite {
 
   test("Parser.Request.parser should handle correct whitespace split across chunks") {
     val defaultMaxHeaderLength = 4096
-    val raw1 = "POST /foo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n"
+    val raw1 = "POST /foo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n"
     val raw2 = "\r\n2\r\naa\r\n0\r\nTrailer: header\r"
     val raw3 = "\n\r\n"
 
@@ -432,7 +437,7 @@ class ParserSuite extends Http4sSuite {
   }
 
   test(
-    "Parser.Response.parser return everything if the body is discarded"
+    "Parser.Response.parser retains all read-ahead when a response body is not expected"
   ) {
     val defaultMaxHeaderLength = 4096
     val raw =
@@ -460,7 +465,7 @@ class ParserSuite extends Http4sSuite {
         .string
     } yield {
       assertEquals(body, "")
-      assertEquals(rest, "")
+      assertEquals(rest, "helloeverything after the body")
     }
   }
 
@@ -513,6 +518,7 @@ class ParserSuite extends Http4sSuite {
     val respS =
       Stream(
         "POST / HTTP/1.1\r\n",
+        "Host: localhost\r\n",
         "Content-Type: text/plain\r\n",
         "Transfer-Encoding: chunked\r\n",
         "Trailer: Expires\r\n",
@@ -533,6 +539,7 @@ class ParserSuite extends Http4sSuite {
         assertEquals(
           req.headers,
           Headers(
+            "Host" -> "localhost",
             "Content-Type" -> "text/plain",
             "Transfer-Encoding" -> "chunked",
             "Trailer" -> "Expires",
@@ -726,7 +733,8 @@ class ParserSuite extends Http4sSuite {
   }
 
   test("Request.parser should reject Transfer-Encoding combined with Content-Length") {
-    val raw = "POST / HTTP/1.1\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    val raw =
+      "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
     Helpers.taking[IO, Byte](Stream.chunk(Chunk.array(raw.getBytes()))).flatMap { take =>
       interceptMessageIO[ParseHeadersError](
         "Encountered Error Attempting to Parse Headers - ContentLengthAndTransferEncoding"
@@ -846,8 +854,97 @@ class ParserSuite extends Http4sSuite {
           .map(_._1)
       }
 
+  private def parseRequestFragments(request: String, chunkSize: Int): IO[Request[IO]] =
+    Helpers
+      .taking[IO, Byte](
+        Stream
+          .chunk(Chunk.array(request.getBytes(StandardCharsets.ISO_8859_1)))
+          .chunkN(chunkSize)
+          .unchunks
+      )
+      .flatMap(read => Parser.Request.parser[IO](4096)(Array.emptyByteArray, read).map(_._1))
+
+  test("Request.parser requires Host on HTTP/1.1, including absolute-form targets") {
+    List("/", "http://localhost/").traverse_ { target =>
+      List(1, 4096).traverse_ { chunkSize =>
+        parseRequestFragments(s"GET $target HTTP/1.1\r\n\r\n", chunkSize)
+          .intercept[ParseHeadersError]
+      }
+    }
+  }
+
+  test("Request.parser allows HTTP/1.0 without Host") {
+    List(1, 4096).traverse_ { chunkSize =>
+      parseRequestFragments("GET / HTTP/1.0\r\n\r\n", chunkSize)
+        .map(_.httpVersion)
+        .assertEquals(HttpVersion.`HTTP/1.0`)
+    }
+  }
+
+  test("Request.parser rejects duplicate and invalid Host for every HTTP/1 version") {
+    List(
+      "Host: localhost\r\nHost: localhost\r\n",
+      "Host: localhost\r\nhOsT: other.example\r\n",
+      "Host: user@localhost\r\n",
+      "Host: localhost/path\r\n",
+      "Host: localhost?query\r\n",
+      "Host: localhost#fragment\r\n",
+      "Host: [::1\r\n",
+      "Host: localhost:abc\r\n",
+      "Host: localhost :80\r\n",
+    ).traverse_ { headers =>
+      List("1.0", "1.1").traverse_ { version =>
+        List(1, 4096).traverse_ { chunkSize =>
+          parseRequestFragments(s"GET / HTTP/$version\r\n$headers\r\n", chunkSize)
+            .intercept[ParseHeadersError]
+        }
+      }
+    }
+  }
+
+  test("Request.parser accepts Host authority syntax, including empty host and port") {
+    List("", "localhost", "localhost:", "localhost:8080", "[::1]:8080").traverse_ { host =>
+      List(1, 4096).traverse_ { chunkSize =>
+        parseRequestFragments(s"GET / HTTP/1.1\r\nHost: $host\r\n\r\n", chunkSize)
+          .map(_.headers.headers.find(_.name == ci"Host").map(_.value))
+          .assertEquals(Some(host))
+      }
+    }
+  }
+
+  test("Request.parser uses the absolute-form authority for Host and routing") {
+    List(1, 4096).traverse_ { chunkSize =>
+      parseRequestFragments(
+        "GET http://target.example:8080/path HTTP/1.1\r\nHost: other.example\r\n\r\n",
+        chunkSize,
+      ).map { request =>
+        assertEquals(request.uri, uri"http://target.example:8080/path")
+        assertEquals(
+          request.headers.headers.filter(_.name == ci"Host"),
+          List(Header.Raw(ci"Host", "target.example:8080")),
+        )
+      }
+    }
+  }
+
   test("HeaderP rejects empty and non-token field names across reads") {
-    List("", "a(b", "a)b", "a@b", "a,b", "a;b", "a=b", "a[b", "a]b", "a?b", "a/b", "a\\b", "a\"b", "a{b", "a}b")
+    List(
+      "",
+      "a(b",
+      "a)b",
+      "a@b",
+      "a,b",
+      "a;b",
+      "a=b",
+      "a[b",
+      "a]b",
+      "a?b",
+      "a/b",
+      "a\\b",
+      "a\"b",
+      "a{b",
+      "a}b",
+    )
       .traverse_ { name =>
         List(1, 4096).traverse_ { chunkSize =>
           parseHeaderFragments(s"$name: value\r\n\r\n", chunkSize)
@@ -866,7 +963,10 @@ class ParserSuite extends Http4sSuite {
   }
 
   test("HeaderP rejects repeated chunked coding across reads") {
-    List("Transfer-Encoding: chunked, Chunked", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked")
+    List(
+      "Transfer-Encoding: chunked, Chunked",
+      "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked",
+    )
       .traverse_ { headers =>
         List(1, 4096).traverse_ { chunkSize =>
           parseHeaderFragments(s"$headers\r\n\r\n", chunkSize).intercept[ParseHeadersError]
@@ -951,7 +1051,14 @@ class ParserSuite extends Http4sSuite {
   }
 
   test("ChunkedEncoding rejects malformed chunk extensions across reads") {
-    List("5;", "5;name=", "5;name=\"unterminated", "5;name=\"a\u0000b\"", "5;name=foo\nbar", "5;name=foo\rbar")
+    List(
+      "5;",
+      "5;name=",
+      "5;name=\"unterminated",
+      "5;name=\"a\u0000b\"",
+      "5;name=foo\nbar",
+      "5;name=foo\rbar",
+    )
       .traverse_ { header =>
         List(1, 4096).traverse_ { chunkSize =>
           decodeChunked(s"$header\r\nhello\r\n0\r\n\r\n", chunkSize = chunkSize)

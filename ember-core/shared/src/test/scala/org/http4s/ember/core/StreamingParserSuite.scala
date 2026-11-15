@@ -67,6 +67,7 @@ class StreamingParserSuite extends Http4sSuite {
     private val RequestFixedBody = toBytes(
       List(
         "POST /foo HTTP/1.1\r\n",
+        "Host: localhost\r\n",
         "Content-Type: text/plain\r\n",
         "Content-Length: 5\r\n\r\n",
         "hello",
@@ -76,6 +77,7 @@ class StreamingParserSuite extends Http4sSuite {
     private val RequestChunkedBody = toBytes(
       List(
         "POST /foo HTTP/1.1\r\n",
+        "Host: localhost\r\n",
         "Content-Type: text/plain\r\n",
         "Transfer-Encoding: chunked\r\n\r\n",
         "7\r\n",

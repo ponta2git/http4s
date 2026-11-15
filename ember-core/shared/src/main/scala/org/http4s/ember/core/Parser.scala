@@ -238,6 +238,9 @@ private[ember] object Parser {
     case object InvalidHeaderName extends Exception with NoStackTrace {
       override val getMessage = "InvalidHeaderName"
     }
+    case object InvalidHost extends Exception with NoStackTrace {
+      override val getMessage = "InvalidHost"
+    }
     case object DuplicateContentLength extends Exception with NoStackTrace {
       override val getMessage = "DuplicateContentLength"
     }
@@ -261,6 +264,9 @@ private[ember] object Parser {
   }
 
   object Request {
+
+    private val hostName = CIString("Host")
+    private val hostParser = Uri.Parser.authority(StandardCharsets.UTF_8)
 
     final case class ReqPrelude(method: Method, uri: Uri, version: HttpVersion, nextIndex: Int)
 
@@ -406,11 +412,29 @@ private[ember] object Parser {
           }
         (headerP, finalBuffer) = y
 
+        // RFC 9112, 3.2: HTTP/1.1 requires Host; every version rejects
+        // duplicate or invalid Host fields. Parse authority syntax directly
+        // so an empty host or empty port remains legal, but userinfo does not.
+        hosts = headerP.headers.headers.filter(_.name == hostName)
+        _ <- hosts match {
+          case Nil if prelude.version < HttpVersion.`HTTP/1.1` => F.unit
+          case host :: Nil if hostParser.parseAll(host.value).exists(_.userInfo.isEmpty) => F.unit
+          case _ => F.raiseError[Unit](HeaderP.ParseHeadersError(HeaderP.InvalidHost))
+        }
+
+        // Absolute-form targets are authoritative even when Host disagrees
+        // (RFC 9112, 3.2.2). Give routing and forwarding one consistent value.
+        requestHeaders = prelude.uri.authority
+          .filter(_ => prelude.uri.scheme.isDefined)
+          .fold(headerP.headers)(authority =>
+            headerP.headers.put(Header.Raw(hostName, authority.copy(userInfo = None).renderString))
+          )
+
         baseReq = org.http4s.Request[F](
           method = prelude.method,
           uri = prelude.uri,
           httpVersion = prelude.version,
-          headers = headerP.headers,
+          headers = requestHeaders,
         )
 
         _ <-
