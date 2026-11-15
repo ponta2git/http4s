@@ -191,6 +191,9 @@ private[ember] object H2Frame {
     def flowControlledSize: Int =
       data.size.toInt + pad.fold(0)(_.size.toInt + 1)
 
+    // Retain the upstream 0.23.38 accessor alongside the fork's existing name.
+    def flowControlSize: Int = flowControlledSize
+
     def toRaw: RawFrame = Data.toRaw(this)
   }
   object Data {
