@@ -453,7 +453,13 @@ private[server] object ServerHelpers extends ServerHelpersPlatform {
       .onError { case err =>
         onWriteFailure(request, resp, err)
       }
-    if (isHead) write.guarantee(H2Server.discardResponseBody(resp.body))
+    if (
+      isHead || !resp.status.isEntityAllowed ||
+      resp.status.responseClass == Status.Informational ||
+      resp.status == Status.NoContent || resp.status == Status.ResetContent ||
+      resp.status == Status.NotModified
+    )
+      write.guarantee(H2Server.discardResponseBody(resp.body))
     else write
   }
 

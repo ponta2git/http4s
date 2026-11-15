@@ -24,6 +24,62 @@ import fs2._
 import org.http4s.syntax.literals._
 
 class EncoderSuite extends Http4sSuite {
+  List(Method.GET, Method.DELETE).foreach { method =>
+    test(s"frame unknown-length $method content with chunked encoding") {
+      val request = Request[IO](method).withBodyStream(Stream.emits("ok".getBytes()).covary[IO])
+      Helpers.encodeRequestRig(request).map { wire =>
+        assert(wire.contains("Transfer-Encoding: chunked\n"), wire)
+        assert(wire.endsWith("\n\n2\nok\n0\n\n"), wire)
+      }
+    }
+  }
+
+  List(false, true).foreach { withLength =>
+    test(s"an empty chunked message never also carries Content-Length (explicit=$withLength)") {
+      val headers =
+        if (withLength)
+          Headers("Transfer-Encoding" -> "chunked", "Content-Length" -> "0")
+        else Headers("Transfer-Encoding" -> "chunked")
+      for {
+        request <- Helpers.encodeRequestRig(Request[IO](Method.POST, headers = headers))
+        response <- Helpers.encodeResponseRig(Response[IO](headers = headers))
+      } yield List(request, response).foreach { wire =>
+        assert(wire.contains("Transfer-Encoding: chunked\n"), wire)
+        assert(!wire.contains("Content-Length:"), wire)
+        assert(wire.endsWith("\n\n0\n\n"), wire)
+      }
+    }
+  }
+
+  test("other transfer codings exclude Content-Length and end with chunked framing") {
+    val headers = Headers("Transfer-Encoding" -> "gzip", "Content-Length" -> "0")
+    for {
+      request <- Helpers.encodeRequestRig(Request[IO](Method.POST, headers = headers))
+      response <- Helpers.encodeResponseRig(Response[IO](headers = headers))
+    } yield List(request, response).foreach { wire =>
+      assert(wire.contains("Transfer-Encoding: gzip\n"), wire)
+      assert(wire.contains("Transfer-Encoding: chunked\n"), wire)
+      assert(!wire.contains("Content-Length:"), wire)
+      assert(wire.endsWith("\n\n0\n\n"), wire)
+    }
+  }
+
+  List(Status.Continue, Status.NoContent, Status.ResetContent, Status.NotModified).foreach {
+    status =>
+      test(s"$status cannot emit content or trailers") {
+        val response = Response[IO](status)
+          .withBodyStream(Stream.raiseError[IO](new AssertionError("forbidden content evaluated")))
+          .putHeaders("Transfer-Encoding" -> "chunked", "Content-Length" -> "42")
+          .withTrailerHeaders(IO.raiseError(new AssertionError("forbidden trailers evaluated")))
+        Helpers.encodeResponseRig(response).map { wire =>
+          assertEquals(wire.indexOf("\n\n"), wire.length - 2)
+          if (status != Status.NotModified) assert(!wire.contains("Transfer-Encoding:"), wire)
+          if (status == Status.ResetContent) assert(wire.contains("Content-Length: 0\n"), wire)
+          else assert(!wire.contains("Content-Length:"), wire)
+        }
+      }
+  }
+
   private object Helpers {
     def stripLines(s: String): String = s.replace("\r\n", "\n")
 

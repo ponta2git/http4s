@@ -49,55 +49,64 @@ class HeadResponseSuite extends Http4sSuite {
         .withTrailerHeaders(IO.raiseError(new AssertionError("HEAD trailers evaluated"))),
       None,
     ),
-  ).foreach { case (name, headResponse, expectedLength) =>
-    test(s"HEAD preserves metadata and the following response: $name") {
-      for {
-        finalized <- Ref.of[IO, Boolean](false)
-        response =
-          if (headResponse.body eq EmptyBody) headResponse
-          else headResponse.withBodyStream(headResponse.body.onFinalize(finalized.set(true)))
-        app = Kleisli[IO, Request[IO], Response[IO]] { request =>
-          IO.pure(
-            if (request.method == Method.HEAD) response
-            else Response[IO]().withEntity(content)
-          )
-        }
-        _ <- EmberServerBuilder
-          .default[IO]
-          .withHost(host"127.0.0.1")
-          .withPort(port"0")
-          .withHttpApp(app)
-          .build
-          .use { server =>
-            Network[IO].connect(server.addressIp4s).use { socket =>
-              val requests =
-                "HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n" +
-                  "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-              for {
-                _ <- socket.write(Chunk.array(requests.getBytes(UTF_8)))
-                wire <- socket.reads.through(fs2.text.utf8.decode).compile.string
-                wasFinalized <- finalized.get
-              } yield {
-                val headerEnd = wire.indexOf("\r\n\r\n")
-                assert(headerEnd >= 0, wire)
-                val headers = wire.take(headerEnd)
-                val contentLength = headers
-                  .split("\r\n")
-                  .iterator
-                  .find(_.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:"))
-                  .map(_.drop("content-length:".length).trim)
-                assertEquals(contentLength, expectedLength)
-                assert(wire.drop(headerEnd + 4).startsWith("HTTP/1.1 200 OK\r\n"), wire)
-                assert(wire.endsWith("\r\n\r\n" + content), wire)
-                assert(
-                  (headResponse.body eq EmptyBody) || wasFinalized,
-                  "suppressed response body was not finalized",
-                )
+  ).map { case (name, response, length) => (name, Method.HEAD, response, length) }
+    .++(List(Status.NoContent, Status.ResetContent, Status.NotModified).map { status =>
+      (
+        s"$status suppresses forbidden content",
+        Method.GET,
+        Response[IO](status).withBodyStream(unexpectedBody),
+        if (status == Status.ResetContent) Some("0") else None,
+      )
+    })
+    .foreach { case (name, method, headResponse, expectedLength) =>
+      test(s"preserve metadata and the following response: $name") {
+        for {
+          finalized <- Ref.of[IO, Boolean](false)
+          response =
+            if (headResponse.body eq EmptyBody) headResponse
+            else headResponse.withBodyStream(headResponse.body.onFinalize(finalized.set(true)))
+          app = Kleisli[IO, Request[IO], Response[IO]] { request =>
+            IO.pure(
+              if (request.uri.path.renderString == "/bodyless") response
+              else Response[IO]().withEntity(content)
+            )
+          }
+          _ <- EmberServerBuilder
+            .default[IO]
+            .withHost(host"127.0.0.1")
+            .withPort(port"0")
+            .withHttpApp(app)
+            .build
+            .use { server =>
+              Network[IO].connect(server.addressIp4s).use { socket =>
+                val requests =
+                  s"$method /bodyless HTTP/1.1\r\nHost: localhost\r\n\r\n" +
+                    "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                for {
+                  _ <- socket.write(Chunk.array(requests.getBytes(UTF_8)))
+                  wire <- socket.reads.through(fs2.text.utf8.decode).compile.string
+                  wasFinalized <- finalized.get
+                } yield {
+                  val headerEnd = wire.indexOf("\r\n\r\n")
+                  assert(headerEnd >= 0, wire)
+                  val headers = wire.take(headerEnd)
+                  val contentLength = headers
+                    .split("\r\n")
+                    .iterator
+                    .find(_.toLowerCase(java.util.Locale.ROOT).startsWith("content-length:"))
+                    .map(_.drop("content-length:".length).trim)
+                  assertEquals(contentLength, expectedLength)
+                  assert(wire.drop(headerEnd + 4).startsWith("HTTP/1.1 200 OK\r\n"), wire)
+                  assert(wire.endsWith("\r\n\r\n" + content), wire)
+                  assert(
+                    (headResponse.body eq EmptyBody) || wasFinalized,
+                    "suppressed response body was not finalized",
+                  )
+                }
               }
             }
-          }
-          .timeout(5.seconds)
-      } yield ()
+            .timeout(5.seconds)
+        } yield ()
+      }
     }
-  }
 }

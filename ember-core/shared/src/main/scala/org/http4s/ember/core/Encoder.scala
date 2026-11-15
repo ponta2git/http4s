@@ -22,6 +22,7 @@ import fs2._
 import org.http4s._
 import org.http4s.headers.Host
 import org.http4s.headers.`Content-Length`
+import org.http4s.headers.`Transfer-Encoding`
 import org.http4s.internal.CharPredicate
 import org.http4s.internal.appendSanitized
 
@@ -50,7 +51,15 @@ private[ember] object Encoder {
       writeBufferSize: Int,
       isHead: Boolean,
   ): Stream[F, Byte] = {
-    var chunked = resp.isChunked
+    val suppressBody = isHead || !resp.status.isEntityAllowed ||
+      resp.status.responseClass == Status.Informational ||
+      resp.status == Status.NoContent || resp.status == Status.ResetContent ||
+      resp.status == Status.NotModified
+    val prohibitFraming =
+      resp.status.responseClass == Status.Informational || resp.status == Status.NoContent
+    val resetContent = resp.status == Status.ResetContent
+    val hasTransferEncoding = resp.headers.headers.exists(_.name == `Transfer-Encoding`.name)
+    var chunked = resp.isChunked && !prohibitFraming && !resetContent
     val initSection = {
       var appliedContentLength = false
       val stringBuilder = new StringBuilder()
@@ -64,7 +73,11 @@ private[ember] object Encoder {
 
       // Apply each header followed by a CRLF
       resp.headers.foreach { h =>
-        if (h.isNameValid) {
+        val framing = h.name == `Content-Length`.name || h.name == `Transfer-Encoding`.name
+        if (
+          h.isNameValid && !(framing && (prohibitFraming || resetContent)) &&
+          !(hasTransferEncoding && h.name == `Content-Length`.name)
+        ) {
           appliedContentLength = appliedContentLength || h.name == `Content-Length`.name
 
           stringBuilder.append(h.name).append(": ")
@@ -80,7 +93,9 @@ private[ember] object Encoder {
       def skipFramingHeader =
         isHead || resp.status.responseClass == Status.Informational ||
           resp.status == Status.NoContent || resp.status == Status.NotModified
-      if (!appliedContentLength && isEmptyBody && !skipFramingHeader) {
+      if (
+        resetContent || (!hasTransferEncoding && !appliedContentLength && isEmptyBody && !skipFramingHeader)
+      ) {
         stringBuilder.append(zeroContentLengthRaw).append(CRLF)
         chunked = false
       } else if (!chunked && !appliedContentLength && !skipFramingHeader) {
@@ -92,7 +107,7 @@ private[ember] object Encoder {
       stringBuilder.toString.getBytes(StandardCharsets.ISO_8859_1)
     }
 
-    if (isHead)
+    if (suppressBody)
       Stream.chunk(Chunk.array(initSection))
     else if (chunked)
       Stream.chunk(Chunk.array(initSection)) ++ resp.body.through(
@@ -116,6 +131,7 @@ private[ember] object Encoder {
     if (uriOriginFormString.exists(ForbiddenUriCharacters)) {
       Stream.raiseError(new IllegalArgumentException(s"Invalid URI: ${uriOriginFormString}"))
     } else {
+      val hasTransferEncoding = req.headers.headers.exists(_.name == `Transfer-Encoding`.name)
       var chunked = req.isChunked
       val initSection = {
         var appliedContentLength = false
@@ -141,7 +157,7 @@ private[ember] object Encoder {
 
         // Apply each header followed by a CRLF
         req.headers.foreach { h =>
-          if (h.isNameValid) {
+          if (h.isNameValid && !(hasTransferEncoding && h.name == `Content-Length`.name)) {
             appliedContentLength = appliedContentLength || h.name == `Content-Length`.name
 
             stringBuilder.append(h.name).append(": ")
@@ -152,10 +168,10 @@ private[ember] object Encoder {
 
         def isEmptyBody = req.body eq EmptyBody
         def isNoPayloadMethod = NoPayloadMethods.contains(req.method)
-        if (!appliedContentLength && isEmptyBody && !isNoPayloadMethod) {
+        if (!hasTransferEncoding && !appliedContentLength && isEmptyBody && !isNoPayloadMethod) {
           stringBuilder.append(zeroContentLengthRaw).append(CRLF)
           chunked = false
-        } else if (!chunked && !appliedContentLength && !isNoPayloadMethod) {
+        } else if (!chunked && !appliedContentLength && (!isEmptyBody || hasTransferEncoding)) {
           stringBuilder.append(chunkedTransferEncodingHeaderRaw).append(CRLF)
           chunked = true
         }
