@@ -136,9 +136,22 @@ private[h2] class H2Stream[F[_]: Temporal](
   def sendMessageBody(mess: Message[F], beforeBody: F[Unit]): F[Unit] = {
     val noTrailers = !mess.attributes.contains(Message.Keys.TrailerHeaders[F])
     val maxFrameSize = remoteSettings.map(_.maxFrameSize.frameSize)
+    // Validate incrementally: do not emit excess bytes or a normal END_STREAM for
+    // a truncated body (RFC 9113, section 8.1.1).
+    def checkLength(body: Stream[F, Byte], remaining: Long): Pull[F, Byte, Unit] =
+      body.pull.uncons.flatMap {
+        case Some((chunk, tail)) if chunk.size.toLong <= remaining =>
+          Pull.output(chunk) >> checkLength(tail, remaining - chunk.size.toLong)
+        case None if remaining == 0L => Pull.done
+        case _ =>
+          Pull.raiseError[F](
+            org.http4s.InvalidBodyException("HTTP/2 body does not match Content-Length")
+          )
+      }
+    val body = mess.contentLength.fold(mess.body)(length => checkLength(mess.body, length).stream)
     maxFrameSize.flatMap { maxFrameSize =>
       val sendBody =
-        mess.body
+        body
           .chunkLimit(maxFrameSize)
           .foreach(c => sendData(c.toByteVector, endStream = false))
           .translate(new (F ~> F) {
@@ -544,28 +557,29 @@ private[h2] class H2Stream[F[_]: Temporal](
       }
       .flatMap {
         case DataReceiveResult.Accepted(previous, isClosed) =>
-          creditConnection(data.flowControlledSize - data.data.size.toInt).whenA(data.pad.isDefined) >>
-          (if (data.data.isEmpty) true.pure[F]
-           else
-             previous.readBuffer
-               .trySend(Right(data.data.copy))
-               .flatMap {
-                 case Right(false) =>
-                   // Closing a full Channel does not release a pending send without a consumer.
-                   Temporal[F]
-                     .race(
-                       previous.readBuffer.send(Right(data.data.copy)),
-                       previous.readBuffer.closed,
-                     )
-                     .map {
-                       case Left(Right(_)) => true
-                       case _ => false
-                     }
-                 case Right(queued) => queued.pure[F]
-                 case Left(_) => false.pure[F]
-               }).flatMap { queued =>
-            discardUnread(data.data.size.toInt).unlessA(queued)
-          } >>
+          creditConnection(data.flowControlledSize - data.data.size.toInt)
+            .whenA(data.pad.isDefined) >>
+            (if (data.data.isEmpty) true.pure[F]
+             else
+               previous.readBuffer
+                 .trySend(Right(data.data.copy))
+                 .flatMap {
+                   case Right(false) =>
+                     // Closing a full Channel does not release a pending send without a consumer.
+                     Temporal[F]
+                       .race(
+                         previous.readBuffer.send(Right(data.data.copy)),
+                         previous.readBuffer.closed,
+                       )
+                       .map {
+                         case Left(Right(_)) => true
+                         case _ => false
+                       }
+                   case Right(queued) => queued.pure[F]
+                   case Left(_) => false.pure[F]
+                 }).flatMap { queued =>
+              discardUnread(data.data.size.toInt).unlessA(queued)
+            } >>
             (previous.readBuffer.close *> previous.trailWith(List.empty).void)
               .whenA(data.endStream) >>
             onClosed.whenA(isClosed)
@@ -711,7 +725,8 @@ private[h2] class H2Stream[F[_]: Temporal](
       .modify { s =>
         val pending = localSettings.initialWindowSize.windowSize - s.readWindow - s.unreadBytes
         val grant = s.state match {
-          case StreamState.Open | StreamState.HalfClosedLocal if pending >= localSettings.initialWindowSize.windowSize / 2 =>
+          case StreamState.Open | StreamState.HalfClosedLocal
+              if pending >= localSettings.initialWindowSize.windowSize / 2 =>
             pending
           case _ => 0
         }
@@ -719,7 +734,10 @@ private[h2] class H2Stream[F[_]: Temporal](
       }
       .flatMap { case (grant, trailers) =>
         Temporal[F]
-          .race(control.getOrElse(enqueue).offer(H2Write.one(H2Frame.WindowUpdate(id, grant))), trailers.get)
+          .race(
+            control.getOrElse(enqueue).offer(H2Write.one(H2Frame.WindowUpdate(id, grant))),
+            trailers.get,
+          )
           .void
           .whenA(grant > 0)
       }

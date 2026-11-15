@@ -1238,7 +1238,7 @@ class H2StreamSuite extends Http4sSuite {
           credited <- Ref[IO].of(0)
           sq <- streamAndQueue(defaultSettings, creditConnection = n => credited.update(_ + n))
           (stream, _) = sq
-      _ <- stream.state.get.flatMap(_.request.complete(Right(Request[fs2.Pure]())))
+          _ <- stream.state.get.flatMap(_.request.complete(Right(Request[fs2.Pure]())))
           _ <- stream.receiveData(H2Frame.Data(1, ByteVector.fill(10)(0), None, completed))
           _ <- cancel(stream).replicateA_(2)
           before <- credited.get
@@ -1272,7 +1272,7 @@ class H2StreamSuite extends Http4sSuite {
               },
           )
           (stream, _) = sq
-      _ <- stream.state.get.flatMap(_.request.complete(Right(Request[fs2.Pure]())))
+          _ <- stream.state.get.flatMap(_.request.complete(Right(Request[fs2.Pure]())))
           _ <- stream
             .receiveData(H2Frame.Data(1, ByteVector.fill(10)(0), None, false))
             .replicateA_(2)
@@ -1303,7 +1303,7 @@ class H2StreamSuite extends Http4sSuite {
           outgoingQueue = Queue.bounded[IO, H2Write[IO]](1),
         )
         (stream, outgoing) = sq
-      _ <- stream.state.get.flatMap(_.request.complete(Right(Request[fs2.Pure]())))
+        _ <- stream.state.get.flatMap(_.request.complete(Right(Request[fs2.Pure]())))
         _ <- outgoing.offer(H2Write.one(H2Frame.Ping.ack))
         _ <- stream
           .receiveData(H2Frame.Data(1, ByteVector.fill(16384)(0), None, false))
@@ -1508,6 +1508,64 @@ class H2StreamSuite extends Http4sSuite {
       assertEquals(state.state, H2Stream.StreamState.Closed)
       assertEquals(total, 32868)
       assertEquals(state.unreadBytes, 0)
+    }
+  }
+
+  List(false, true).foreach { request =>
+    List(0L, 2L, 4L).foreach { length =>
+      test(
+        s"outgoing body length mismatch resets without END_STREAM: request=$request length=$length"
+      ) {
+        for {
+          pair <- streamAndQueue(
+            defaultSettings,
+            if (request) H2Connection.ConnectionType.Client else H2Connection.ConnectionType.Server,
+          )
+          (stream, queue) = pair
+          body = Stream.emits(Vector[Byte](1, 2, 3)).covary[IO]
+          message =
+            if (request)
+              Request[IO]().withBodyStream(body).putHeaders("Content-Length" -> length.toString)
+            else Response[IO]().withBodyStream(body).putHeaders("Content-Length" -> length.toString)
+          result <- stream.sendMessageBody(message).attempt
+          frames <- drainFrames(queue)
+          state <- stream.state.get
+        } yield {
+          assert(result.left.exists(_.isInstanceOf[org.http4s.InvalidBodyException]), clue(result))
+          assertEquals(
+            frames.collect { case reset: H2Frame.RstStream => reset },
+            Vector(H2Error.InternalError.toRst(1)),
+          )
+          assert(!frames.exists { case data: H2Frame.Data => data.endStream; case _ => false })
+          assertEquals(state.state, H2Stream.StreamState.Closed)
+        }
+      }
+    }
+  }
+
+  test("outgoing body length accepts exact chunked content and finalizes on a mismatch") {
+    List(3L, 4L).traverse_ { length =>
+      for {
+        released <- Ref[IO].of(false)
+        pair <- streamAndQueue(defaultSettings)
+        (stream, queue) = pair
+        message = Response[IO]()
+          .withBodyStream(
+            (Stream.emit(1.toByte) ++ Stream.emits(Vector[Byte](2, 3)))
+              .covary[IO]
+              .onFinalize(released.set(true))
+          )
+          .putHeaders("Content-Length" -> length.toString)
+        result <- stream.sendMessageBody(message).attempt
+        frames <- drainFrames(queue)
+        finalized <- released.get
+      } yield {
+        assert(finalized)
+        assertEquals(result.isRight, length == 3L)
+        val data = frames.collect { case data: H2Frame.Data => data }
+        assertEquals(data.foldLeft(ByteVector.empty)(_ ++ _.data), ByteVector(1, 2, 3))
+        assertEquals(data.exists(_.endStream), length == 3L)
+      }
     }
   }
 
