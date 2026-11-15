@@ -206,6 +206,39 @@ class ClientHelpersSuite extends Http4sSuite {
     } yield testResult
   }
 
+  test("HEAD final response read-ahead cannot become a response to the next pooled request") {
+    val wire = "HTTP/1.1 103 Early Hints\r\n\r\n" +
+      "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n" +
+      "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged"
+    for {
+      parsed <- ClientHelpers.parseResponse[IO](
+        4096,
+        Method.HEAD,
+        wire.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1),
+        IO.raiseError(new AssertionError("read beyond buffered HEAD responses")),
+      )
+      nextBytes <- Ref[IO].of(Array.emptyByteArray)
+      reuse <- Ref[IO].of(Reusable.DontReuse: Reusable)
+      _ <- ClientHelpers.postProcessResponse[IO](
+        Request[IO](Method.HEAD),
+        parsed._1,
+        parsed._2,
+        nextBytes,
+        reuse,
+        IO.raiseError(new AssertionError("started a read on a contaminated connection")),
+        maxDrainBytes = 1024L,
+        drainTimeout = 5.seconds,
+        logger = logger,
+      )
+      result <- reuse.get
+      buffered <- nextBytes.get
+    } yield {
+      assertEquals(parsed._1.status, Status.Ok)
+      assertEquals(result, Reusable.DontReuse)
+      assertEquals(buffered.toVector, Vector.empty[Byte])
+    }
+  }
+
   test("Postprocess response should save drained bytes when reused") {
     for {
       nextBytes <- Ref[IO].of(Array.emptyByteArray)

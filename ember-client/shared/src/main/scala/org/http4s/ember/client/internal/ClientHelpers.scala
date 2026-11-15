@@ -252,6 +252,10 @@ private[client] object ClientHelpers {
         (req.method == Method.CONNECT && resp.status.isSuccess)
     )(
       drain.flatMap {
+        case Some(bytes) if req.method == Method.HEAD && bytes.nonEmpty =>
+          // There is no outstanding next request. Bytes following the final
+          // HEAD headers are unsolicited and must not become another response.
+          F.unit
         case Some(bytes) =>
           nextBytes.set(bytes) *>
             startNextRead *> // start the next read before returning to pool
