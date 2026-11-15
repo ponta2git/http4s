@@ -84,7 +84,8 @@ private[h2] class H2Connection[F[_]](
         streams.exists { stream =>
           stream.state match {
             case H2Stream.StreamState.Idle | H2Stream.StreamState.ReservedLocal |
-                H2Stream.StreamState.HalfClosedRemote => true
+                H2Stream.StreamState.HalfClosedRemote =>
+              true
             case H2Stream.StreamState.Open | H2Stream.StreamState.HalfClosedLocal =>
               connection.advertisedReadWindow <= 0 || stream.advertisedReadWindow <= 0
             case _ => false
@@ -346,12 +347,20 @@ private[h2] class H2Connection[F[_]](
   }
 
   private def receiveConnectionData(dataSize: Int): F[Unit] =
-    state.modify { s =>
-      val remaining = s.readWindow - dataSize
-      if (remaining < 0) (s, false)
-      else
-        (s.copy(readWindow = remaining, advertisedReadWindow = s.advertisedReadWindow - dataSize), true)
-    }.flatMap(valid => goAway(H2Error.FlowControlError).unlessA(valid))
+    state
+      .modify { s =>
+        val remaining = s.readWindow - dataSize
+        if (remaining < 0) (s, false)
+        else
+          (
+            s.copy(
+              readWindow = remaining,
+              advertisedReadWindow = s.advertisedReadWindow - dataSize,
+            ),
+            true,
+          )
+      }
+      .flatMap(valid => goAway(H2Error.FlowControlError).unlessA(valid))
 
   // Retain reset notification only while DATA is queued or being written, independently
   // of request-handler cleanup. The bounded outgoing queue bounds the retained backlog.
@@ -476,9 +485,11 @@ private[h2] class H2Connection[F[_]](
         case H2Frame.WindowUpdate(0, size) =>
           state.update(s => s.copy(advertisedReadWindow = s.advertisedReadWindow + size))
         case H2Frame.WindowUpdate(id, size) =>
-          mapRef.get.flatMap(_.get(id).traverse_(
-            _.state.update(s => s.copy(advertisedReadWindow = s.advertisedReadWindow + size))
-          ))
+          mapRef.get.flatMap(
+            _.get(id).traverse_(
+              _.state.update(s => s.copy(advertisedReadWindow = s.advertisedReadWindow + size))
+            )
+          )
         case _ => F.unit
       }
 
@@ -676,8 +687,11 @@ private[h2] class H2Connection[F[_]](
               case Right(frame) => F.pure(Some((frame, leftover)))
               case Left(H2Error.FrameSizeError)
                   if raw.`type` == H2Frame.Priority.`type` && raw.identifier != 0 =>
-                state.get.flatMap { s =>
-                  if (s.headersInProgress.isDefined || s.pushPromiseInProgress.isDefined)
+                (settingsAck.tryGet, state.get).tupled.flatMap { case (initial, s) =>
+                  // Stream-error recovery must not skip the mandatory connection preface.
+                  if (
+                    initial.isEmpty || s.headersInProgress.isDefined || s.pushPromiseInProgress.isDefined
+                  )
                     goAway(H2Error.ProtocolError)
                   else
                     mapRef.get.flatMap(
@@ -1028,7 +1042,8 @@ private[h2] class H2Connection[F[_]](
         val size = d.flowControlledSize
         mapRef.get.map(_.get(i)).flatMap {
           case Some(stream) => receiveConnectionData(size) >> stream.receiveData(d)
-          case None if isClosedStreamId(i, s) => receiveConnectionData(size) >> creditReadWindow(size)
+          case None if isClosedStreamId(i, s) =>
+            receiveConnectionData(size) >> creditReadWindow(size)
           case None =>
             logger.warn(
               s"Received Data Frame for idle stream $i - Protocol Error - Issuing GoAway"

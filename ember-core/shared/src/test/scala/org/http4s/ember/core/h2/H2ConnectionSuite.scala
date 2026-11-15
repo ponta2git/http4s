@@ -185,13 +185,21 @@ class H2ConnectionSuite extends Http4sSuite {
     for {
       remaining <- Ref[IO].of(Option(Chunk.byteVector(input)))
       parsed <- Deferred[IO, Unit]
-      socket <- testSocket(ByteVector.empty, _ => IO.unit, Some(
-        remaining.getAndSet(None).flatMap {
-          case Some(bytes) => IO.pure(Some(bytes))
-          case None => parsed.complete(()) >> IO.never
-        }
-      ))
-      h2 <- mkConnection(H2Frame.Settings.ConnectionSettings.default, input, socketOverride = Some(socket))
+      socket <- testSocket(
+        ByteVector.empty,
+        _ => IO.unit,
+        Some(
+          remaining.getAndSet(None).flatMap {
+            case Some(bytes) => IO.pure(Some(bytes))
+            case None => parsed.complete(()) >> IO.never
+          }
+        ),
+      )
+      h2 <- mkConnection(
+        H2Frame.Settings.ConnectionSettings.default,
+        input,
+        socketOverride = Some(socket),
+      )
       stream <- h2.initiateRemoteStreamById(1)
       _ <- stream.state.update(_.copy(state = H2Stream.StreamState.Open))
       _ <- stream.state.get.flatMap(_.request.complete(Right(org.http4s.Request[fs2.Pure]())))
@@ -1090,6 +1098,25 @@ class H2ConnectionSuite extends Http4sSuite {
           Some(H2Error.ProtocolError.value),
         )
       }
+  }
+
+  List(H2Connection.ConnectionType.Client, H2Connection.ConnectionType.Server).foreach { role =>
+    test(s"$role rejects malformed PRIORITY before the SETTINGS preface") {
+      val malformed = H2Frame.RawFrame.toByteVector(
+        H2Frame.RawFrame(0, H2Frame.Priority.`type`.toByte, 0, 1, ByteVector.empty)
+      )
+      val settings = H2Frame.Settings(0, false, Nil)
+      for {
+        h2 <- mkConnection(
+          H2Frame.Settings.ConnectionSettings.default,
+          malformed ++ frameBytes(settings, H2Frame.Ping.default),
+          role,
+          handshakeComplete = false,
+        )
+        _ <- h2.readLoop
+        frames <- drainOutgoing(h2)
+      } yield assertEquals(frames, Vector(H2Error.ProtocolError.toGoAway(0)))
+    }
   }
 
   test("unsolicited server HEADERS cannot open an unreserved push stream") {
