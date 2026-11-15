@@ -19,7 +19,6 @@ package org.http4s.ember.server
 import cats.data.Kleisli
 import cats.effect._
 import cats.effect.std.Semaphore
-import cats.syntax.all._
 import com.comcast.ip4s._
 import fs2.Chunk
 import fs2.Stream
