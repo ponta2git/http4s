@@ -268,6 +268,31 @@ private[ember] object Parser {
     private val hostName = CIString("Host")
     private val hostParser = Uri.Parser.authority(StandardCharsets.UTF_8)
 
+    private def parseRequestTarget(method: Method, target: String): ParseResult[Uri] =
+      if (method == Method.CONNECT) {
+        // CONNECT uses host:port, never an absolute URI or an origin-form
+        // path. In particular, a DNS host must not be mistaken for a scheme.
+        ParseResult.fromParser(hostParser, "Invalid CONNECT authority")(target).flatMap { authority =>
+          if (
+            authority.userInfo.isEmpty && authority.host.value.nonEmpty &&
+            authority.port.exists(port => port > 0 && port <= 65535)
+          ) Right(Uri(authority = Some(authority)))
+          else
+            Left(
+              ParseFailure("Invalid CONNECT authority", "Expected a host and TCP port in 1..65535")
+            )
+        }
+      } else if (target == "*") {
+        if (method == Method.OPTIONS) Right(Uri(path = Uri.Path.Asterisk))
+        else Left(ParseFailure("Invalid request target", "Only OPTIONS permits asterisk-form"))
+      } else
+        Uri.requestTarget(target).flatMap { uri =>
+          // The general request-target parser also accepts authority-form.
+          // Other methods require origin-form or an absolute URI (RFC 9112, 3.2).
+          if (target.startsWith("/") || uri.scheme.isDefined) Right(uri)
+          else Left(ParseFailure("Invalid request target", "Expected origin-form or absolute-form"))
+        }
+
     final case class ReqPrelude(method: Method, uri: Uri, version: HttpVersion, nextIndex: Int)
 
     object ReqPrelude {
@@ -327,7 +352,10 @@ private[ember] object Parser {
               }
             case 1 =>
               if (value == space) {
-                Uri.fromString(new String(message, start, idx - start)) match {
+                parseRequestTarget(
+                  method,
+                  new String(message, start, idx - start, StandardCharsets.ISO_8859_1),
+                ) match {
                   case Left(e) =>
                     throwable = e
                     complete = true
@@ -424,11 +452,15 @@ private[ember] object Parser {
 
         // Absolute-form targets are authoritative even when Host disagrees
         // (RFC 9112, 3.2.2). Give routing and forwarding one consistent value.
-        requestHeaders = prelude.uri.authority
-          .filter(_ => prelude.uri.scheme.isDefined)
-          .fold(headerP.headers)(authority =>
-            headerP.headers.put(Header.Raw(hostName, authority.copy(userInfo = None).renderString))
-          )
+        requestHeaders =
+          if (prelude.uri.scheme.isDefined)
+            headerP.headers.put(
+              Header.Raw(
+                hostName,
+                prelude.uri.authority.fold("")(_.copy(userInfo = None).renderString),
+              )
+            )
+          else headerP.headers
 
         baseReq = org.http4s.Request[F](
           method = prelude.method,

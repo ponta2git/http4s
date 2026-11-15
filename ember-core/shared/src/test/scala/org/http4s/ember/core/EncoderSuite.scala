@@ -80,6 +80,61 @@ class EncoderSuite extends Http4sSuite {
       }
   }
 
+  test("OPTIONS preserves the asterisk-form target") {
+    val request = Request[IO](Method.OPTIONS, Uri(path = Uri.Path.Asterisk))
+    Helpers
+      .encodeRequestRig(request)
+      .map(wire => assert(wire.startsWith("OPTIONS * HTTP/1.1\n"), wire))
+  }
+
+  List("example.com:443", "[::1]:443").foreach { authority =>
+    test(s"CONNECT uses authority-form for $authority") {
+      val request = Request[IO](Method.CONNECT, Uri.unsafeFromString(s"http://$authority"))
+      Helpers.encodeRequestRig(request).map { wire =>
+        assert(wire.startsWith(s"CONNECT $authority HTTP/1.1\n"), wire)
+        assert(wire.contains(s"Host: $authority\n"), wire)
+      }
+    }
+  }
+
+  test("CONNECT uses the target scheme's default port") {
+    List(uri"http://example.com" -> 80, uri"https://example.com" -> 443).traverse_ {
+      case (uri, port) =>
+        Helpers.encodeRequestRig(Request[IO](Method.CONNECT, uri)).map { wire =>
+          assert(wire.startsWith(s"CONNECT example.com:$port HTTP/1.1\n"), wire)
+        }
+    }
+  }
+
+  test("CONNECT rejects missing or invalid ports and userinfo") {
+    List(
+      uri"//example.com",
+      uri"http://example.com:0",
+      uri"http://example.com:65536",
+      uri"http://user@example.com:443",
+    ).traverse_ { uri =>
+      Helpers.encodeRequestRig(Request[IO](Method.CONNECT, uri)).attempt.map { result =>
+        assert(result.swap.exists(_.isInstanceOf[IllegalArgumentException]))
+      }
+    }
+  }
+
+  test("HTTP/1.1 without an authority emits an empty Host") {
+    Helpers.encodeRequestRig(Request[IO]()).map { wire =>
+      assert(wire.contains("Host: \n"), wire)
+    }
+  }
+
+  test("automatic Host excludes URI userinfo") {
+    Helpers
+      .encodeRequestRig(Request[IO](Method.GET, uri"http://user:password@example.com:80/path"))
+      .map { wire =>
+        assert(wire.contains("Host: example.com:80\n"), wire)
+        assert(!wire.contains("user"), wire)
+        assert(!wire.contains("password"), wire)
+      }
+  }
+
   private object Helpers {
     def stripLines(s: String): String = s.replace("\r\n", "\n")
 
@@ -181,7 +236,8 @@ class EncoderSuite extends Http4sSuite {
     val req = Request[IO](Method.POST)
 
     val expected =
-      """POST / HTTP/1.1
+      s"""POST / HTTP/1.1
+      |Host: ${""}
       |Content-Length: 0
       |
       |""".stripMargin
@@ -229,7 +285,8 @@ class EncoderSuite extends Http4sSuite {
     val req = Request[IO](Method.POST, body = Stream.chunk(Chunk.empty))
 
     val expected =
-      """POST / HTTP/1.1
+      s"""POST / HTTP/1.1
+      |Host: ${""}
       |Transfer-Encoding: chunked
       |
       |0

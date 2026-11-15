@@ -927,6 +927,84 @@ class ParserSuite extends Http4sSuite {
     }
   }
 
+  test("Request.parser preserves origin-form paths beginning with two slashes") {
+    List(1, 4096).traverse_ { chunkSize =>
+      parseRequestFragments(
+        "GET //other.example/path?x=y HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        chunkSize,
+      ).map { request =>
+        assertEquals(request.uri.authority, None)
+        assertEquals(request.uri.path.renderString, "//other.example/path")
+        assertEquals(request.uri.query.renderString, "x=y")
+        assertEquals(request.headers.headers, List(Header.Raw(ci"Host", "localhost")))
+      }
+    }
+  }
+
+  test("Request.parser clears Host for an absolute-form URI without authority") {
+    List(1, 4096).traverse_ { chunkSize =>
+      parseRequestFragments(
+        "GET urn:example HTTP/1.1\r\nHost: other.example\r\n\r\n",
+        chunkSize,
+      ).map { request =>
+        assertEquals(request.uri, uri"urn:example")
+        assertEquals(request.headers.headers, List(Header.Raw(ci"Host", "")))
+      }
+    }
+  }
+
+  test("Request.parser represents CONNECT authority independently of URI schemes") {
+    List(
+      "example.com:443" -> uri"//example.com:443",
+      "127.0.0.1:80" -> uri"//127.0.0.1:80",
+      "[::1]:65535" -> uri"//[::1]:65535",
+    ).traverse_ { case (target, expected) =>
+      List(1, 4096).traverse_ { chunkSize =>
+        parseRequestFragments(s"CONNECT $target HTTP/1.1\r\nHost: localhost\r\n\r\n", chunkSize)
+          .map(_.uri)
+          .assertEquals(expected)
+      }
+    }
+  }
+
+  test("Request.parser preserves server-wide OPTIONS asterisk-form") {
+    List(1, 4096).traverse_ { chunkSize =>
+      parseRequestFragments("OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n", chunkSize)
+        .map(_.uri)
+        .assertEquals(Uri(path = Uri.Path.Asterisk))
+    }
+  }
+
+  test("Request.parser rejects invalid targets and forms that do not match the method") {
+    List(
+      "GET /path#fragment",
+      "GET http://localhost/path#fragment",
+      "GET relative",
+      "GET ?query",
+      "GET ",
+      "GET *",
+      "GET 127.0.0.1:443",
+      "GET [::1]:443",
+      "CONNECT example.com",
+      "CONNECT example.com:",
+      "CONNECT example.com:0",
+      "CONNECT example.com:65536",
+      "CONNECT :443",
+      "CONNECT user@example.com:443",
+      "CONNECT /path",
+      "CONNECT http://example.com:443/",
+      "CONNECT example.com:443/path",
+      "CONNECT example.com:443?query",
+      "CONNECT example.com:443#fragment",
+      "CONNECT *",
+    ).traverse_ { requestLine =>
+      List(1, 4096).traverse_ { chunkSize =>
+        parseRequestFragments(s"$requestLine HTTP/1.1\r\nHost: localhost\r\n\r\n", chunkSize)
+          .intercept[Parser.Request.ReqPrelude.ParsePreludeError]
+      }
+    }
+  }
+
   test("HeaderP rejects empty and non-token field names across reads") {
     List(
       "",

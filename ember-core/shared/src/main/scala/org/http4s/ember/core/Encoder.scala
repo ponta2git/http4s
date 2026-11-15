@@ -126,10 +126,26 @@ private[ember] object Encoder {
       req: Request[F],
       writeBufferSize: Int = 32 * 1024,
   ): Stream[F, Byte] = {
-    val uriOriginFormString = req.uri.toOriginForm.renderString
+    val requestTarget =
+      if (req.method == Method.CONNECT)
+        req.uri.authority
+          .map { authority =>
+            val defaultPort = req.uri.scheme.collect {
+              case Uri.Scheme.http => 80
+              case Uri.Scheme.https => 443
+            }
+            authority.copy(port = authority.port.orElse(defaultPort))
+          }
+          .filter(a =>
+            a.userInfo.isEmpty && a.host.value.nonEmpty && a.port.exists(p => p > 0 && p <= 65535)
+          )
+          .map(_.renderString)
+      else if (req.uri.path == Uri.Path.Asterisk)
+        if (req.method == Method.OPTIONS && req.uri.query.isEmpty) Some("*") else None
+      else Some(req.uri.toOriginForm.renderString)
 
-    if (uriOriginFormString.exists(ForbiddenUriCharacters)) {
-      Stream.raiseError(new IllegalArgumentException(s"Invalid URI: ${uriOriginFormString}"))
+    if (requestTarget.isEmpty || requestTarget.exists(_.exists(ForbiddenUriCharacters))) {
+      Stream.raiseError(new IllegalArgumentException("Invalid HTTP request target"))
     } else {
       val hasTransferEncoding = req.headers.headers.exists(_.name == `Transfer-Encoding`.name)
       var chunked = req.isChunked
@@ -141,19 +157,22 @@ private[ember] object Encoder {
         stringBuilder
           .append(req.method.renderString)
           .append(SPACE)
-          .append(uriOriginFormString)
+          .append(requestTarget.get)
           .append(SPACE)
           .append(req.httpVersion.renderString)
           .append(CRLF)
 
         // Host From Uri Becomes Header if not already present in headers
-        if (!req.headers.contains[Host])
-          req.uri.authority.foreach { auth =>
+        if (!req.headers.contains[Host]) {
+          val authority = req.uri.authority.map(_.copy(userInfo = None).renderString)
+          // HTTP/1.1 requires Host even when the target has no authority, such as
+          // requests over Unix sockets (RFC 9112, 3.2).
+          if (authority.isDefined || req.httpVersion >= HttpVersion.`HTTP/1.1`)
             stringBuilder
               .append("Host: ")
-              .append(auth.renderString)
+              .append(authority.getOrElse(""))
               .append(CRLF)
-          }
+        }
 
         // Apply each header followed by a CRLF
         req.headers.foreach { h =>
