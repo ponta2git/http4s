@@ -611,4 +611,86 @@ class H2ServerRequestBodySuite extends Http4sSuite {
       _ = assertEquals(finalized, List(cats.effect.kernel.Resource.ExitCase.Canceled))
     } yield ()
   }
+  test("response framing preserves HEAD and 304 representation lengths") {
+    List(
+      org.http4s.Method.HEAD -> Status.Ok,
+      org.http4s.Method.GET -> Status.NotModified,
+    ).foreach { case (method, status) =>
+      val response = Response[IO](status).putHeaders("Content-Length" -> "123")
+      assertEquals(H2Server.responseForRequest(method, response).contentLength, Some(123L))
+    }
+  }
+
+  List(
+    org.http4s.Method.GET -> Status.NoContent,
+    org.http4s.Method.CONNECT -> Status.Ok,
+    org.http4s.Method.CONNECT -> Status.NoContent,
+  ).foreach { case (method, status) =>
+    test(s"$method $status removes forbidden Content-Length and frames DATA correctly") {
+      TestControl.executeEmbed {
+        for {
+          input <- Queue.unbounded[IO, ByteVector]
+          output <- Queue.unbounded[IO, H2Frame]
+          observed <- Ref[IO].of(Vector.empty[H2Frame])
+          hpack <- Hpack.create[IO](65535)
+          requestFields =
+            if (method == org.http4s.Method.CONNECT)
+              NonEmptyList.of(
+                (":method", "CONNECT", false),
+                (":authority", "localhost:443", false),
+                ("content-length", "0", false),
+              )
+            else
+              NonEmptyList.of(
+                (":method", "GET", false),
+                (":scheme", "http", false),
+                (":authority", "localhost", false),
+                (":path", "/", false),
+              )
+          headers <- hpack.encodeHeaders(requestFields)
+          logger <- NoOpFactory[IO].fromClass(classOf[H2ServerRequestBodySuite])
+          app = Kleisli { (request: org.http4s.Request[IO]) =>
+            IO.pure(
+              Response[IO](status).withBodyStream(request.body).putHeaders("Content-Length" -> "99")
+            )
+          }
+          _ <- H2Server
+            .fromSocket(socket(input, output, observed), app, 1.minute, 1.minute, settings, logger)
+            .use(_ => IO.never[Unit])
+            .background
+            .use { _ =>
+              for {
+                _ <- input.offer(
+                  frameBytes(
+                    List(
+                      H2Frame.Settings.ConnectionSettings.toSettings(settings),
+                      H2Frame.Headers(1, None, false, true, headers, None),
+                      H2Frame.Data(1, ByteVector(1, 2, 3), None, true),
+                    )
+                  )
+                )
+                frames <- awaitResponseEnd(output, 1)
+                responseBlock = frames
+                  .collect {
+                    case headers: H2Frame.Headers if headers.identifier == 1 => headers.headerBlock
+                  }
+                  .foldLeft(ByteVector.empty)(_ ++ _)
+                responseFields <- hpack.decodeHeaders(responseBlock)
+                data = frames
+                  .collect { case H2Frame.Data(1, bytes, _, _) => bytes }
+                  .foldLeft(ByteVector.empty)(_ ++ _)
+              } yield {
+                assert(!responseFields.exists(_._1 == "content-length"))
+                assertEquals(
+                  data,
+                  if (method == org.http4s.Method.CONNECT) ByteVector(1, 2, 3) else ByteVector.empty,
+                )
+                assert(!frames.exists { case _: H2Frame.RstStream => true; case _ => false })
+              }
+            }
+        } yield ()
+      }
+    }
+  }
+
 }

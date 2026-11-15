@@ -148,7 +148,12 @@ private[h2] class H2Stream[F[_]: Temporal](
             org.http4s.InvalidBodyException("HTTP/2 body does not match Content-Length")
           )
       }
-    val body = mess.contentLength.fold(mess.body)(length => checkLength(mess.body, length).stream)
+    val length = mess match {
+      // CONNECT DATA carries tunnel bytes, not HTTP message content.
+      case request: org.http4s.Request[F] if request.method == org.http4s.Method.CONNECT => None
+      case _ => mess.contentLength
+    }
+    val body = length.fold(mess.body)(length => checkLength(mess.body, length).stream)
     maxFrameSize.flatMap { maxFrameSize =>
       val sendBody =
         body
@@ -172,7 +177,7 @@ private[h2] class H2Stream[F[_]: Temporal](
   }
 
   def sendTrailerHeaders(mess: Message[F]): F[Unit] =
-    mess.attributes.lookup(Message.Keys.TrailerHeaders[F]) match {
+    (mess.attributes.lookup(Message.Keys.TrailerHeaders[F]) match {
       case None => Applicative[F].unit
       case Some(fhs) =>
         fhs.flatMap { hs =>
@@ -194,7 +199,7 @@ private[h2] class H2Stream[F[_]: Temporal](
               .toNel
               .fold(sendData(ByteVector.empty, endStream = true))(sendHeaders(_, endStream = true))
         }
-    }
+    }).onError { case _ => rstStream(H2Error.InternalError) }
 
   private def headerFrames(
       first: H2Frame,
@@ -212,52 +217,75 @@ private[h2] class H2Stream[F[_]: Temporal](
     if (!PseudoHeaders.validOutgoing(headers, connectionType == H2Connection.ConnectionType.Client))
       new IllegalArgumentException("Invalid HTTP/2 fields").raiseError[F, Unit]
     else
-      state.get.flatMap { s =>
-        s.state match {
-          case StreamState.Idle | StreamState.HalfClosedRemote | StreamState.Open |
-              StreamState.ReservedLocal =>
-            val frames = remoteSettings.flatMap { settings =>
-              hpack.encodeHeadersWith(headers) { bv =>
-                val size = settings.maxFrameSize.frameSize
-                val frame =
-                  H2Frame.Headers(id, None, endStream, bv.size <= size, bv.take(size.toLong), None)
-                Applicative[F].pure(headerFrames(frame, id, bv.drop(size.toLong), size))
+      state.get.flatMap(s => s.request.tryGet.tupleLeft(s)).flatMap { case (s, request) =>
+        val tunnel = connectionType == H2Connection.ConnectionType.Server &&
+          request.flatMap(_.toOption).exists(_.method == org.http4s.Method.CONNECT) &&
+          PseudoHeaders
+            .headersToResponseNoBody(headers.map(h => (h._1, h._2)))
+            .exists(_.status.isSuccess)
+        if (s.tunnelEstablished)
+          new IllegalArgumentException("HEADERS are not allowed on an HTTP/2 tunnel")
+            .raiseError[F, Unit]
+        else
+          s.state match {
+            case StreamState.Idle | StreamState.HalfClosedRemote | StreamState.Open |
+                StreamState.ReservedLocal =>
+              val frames = remoteSettings.flatMap { settings =>
+                hpack.encodeHeadersWith(headers) { bv =>
+                  val size = settings.maxFrameSize.frameSize
+                  val frame =
+                    H2Frame.Headers(
+                      id,
+                      None,
+                      endStream,
+                      bv.size <= size,
+                      bv.take(size.toLong),
+                      None,
+                    )
+                  Applicative[F].pure(headerFrames(frame, id, bv.drop(size.toLong), size))
+                }
               }
-            }
-            Temporal[F].uncancelable { poll =>
-              s.request
-                .complete(
-                  PseudoHeaders
-                    .headersToRequestNoBody(headers.map(h => (h._1, h._2)))
-                    .toRight(new IllegalArgumentException("Invalid HTTP/2 request"))
-                )
-                .void
-                .whenA(
-                  connectionType == H2Connection.ConnectionType.Client && s.state == StreamState.Idle
-                ) >>
-                state
-                  .modify { current =>
-                    val next: StreamState = (current.state, endStream) match {
-                      case (StreamState.Idle, false) => StreamState.Open
-                      case (StreamState.Idle, true) => StreamState.HalfClosedLocal
-                      case (StreamState.HalfClosedRemote, false) => StreamState.HalfClosedRemote
-                      case (StreamState.HalfClosedRemote, true) => StreamState.Closed
-                      case (StreamState.Open, false) => StreamState.Open
-                      case (StreamState.Open, true) => StreamState.HalfClosedLocal
-                      case (StreamState.ReservedLocal, true) => StreamState.Closed
-                      case (StreamState.ReservedLocal, false) => StreamState.HalfClosedRemote
-                      case (other, _) => other
+              Temporal[F].uncancelable { poll =>
+                s.request
+                  .complete(
+                    PseudoHeaders
+                      .headersToRequestNoBody(headers.map(h => (h._1, h._2)))
+                      .toRight(new IllegalArgumentException("Invalid HTTP/2 request"))
+                  )
+                  .void
+                  .whenA(
+                    connectionType == H2Connection.ConnectionType.Client && s.state == StreamState.Idle
+                  ) >>
+                  state
+                    .modify { current =>
+                      val next: StreamState = (current.state, endStream) match {
+                        case (StreamState.Idle, false) => StreamState.Open
+                        case (StreamState.Idle, true) => StreamState.HalfClosedLocal
+                        case (StreamState.HalfClosedRemote, false) => StreamState.HalfClosedRemote
+                        case (StreamState.HalfClosedRemote, true) => StreamState.Closed
+                        case (StreamState.Open, false) => StreamState.Open
+                        case (StreamState.Open, true) => StreamState.HalfClosedLocal
+                        case (StreamState.ReservedLocal, true) => StreamState.Closed
+                        case (StreamState.ReservedLocal, false) => StreamState.HalfClosedRemote
+                        case (other, _) => other
+                      }
+                      (
+                        current.copy(
+                          state = next,
+                          tunnelEstablished = current.tunnelEstablished || tunnel,
+                          contentLengthCheck = if (tunnel) None else current.contentLengthCheck,
+                        ),
+                        next,
+                      )
                     }
-                    (current.copy(state = next), next)
-                  }
-                  .flatMap { next =>
-                    poll(enqueue.offer(H2Write(frames)))
-                      .onCancel(abandonOpening.whenA(s.state == StreamState.Idle)) >>
-                      onClosed.whenA(next == StreamState.Closed)
-                  }
-            }
-          case _ => new CancellationException("Stream was closed").raiseError
-        }
+                    .flatMap { next =>
+                      poll(enqueue.offer(H2Write(frames)))
+                        .onCancel(abandonOpening.whenA(s.state == StreamState.Idle)) >>
+                        onClosed.whenA(next == StreamState.Closed)
+                    }
+              }
+            case _ => new CancellationException("Stream was closed").raiseError
+          }
       }
 
   def sendData(bv: ByteVector, endStream: Boolean): F[Unit] =
@@ -352,12 +380,19 @@ private[h2] class H2Stream[F[_]: Temporal](
       continuations: List[H2Frame.Continuation],
   ): F[Unit] = {
 
-    def initialMessage(length: Option[Long])(publish: F[Unit]): Option[F[Unit]] =
+    def initialMessage(length: Option[Long], tunnel: Boolean = false)(
+        publish: F[Unit]
+    ): Option[F[Unit]] =
       cats
         .Alternative[Option]
         .guard(!headers.endStream || length.forall(_ == 0))
         .as(
-          state.update(s => s.copy(contentLengthCheck = length.map(_ -> 0L))) >> publish
+          state.update(s =>
+            s.copy(
+              contentLengthCheck = length.map(_ -> 0L),
+              tunnelEstablished = s.tunnelEstablished || tunnel,
+            )
+          ) >> publish
         )
 
     val block = headers.headerBlock ++ continuations.foldLeft(ByteVector.empty) {
@@ -382,7 +417,7 @@ private[h2] class H2Stream[F[_]: Temporal](
             def trailers: Option[F[Unit]] = cats
               .Alternative[Option]
               .guard(
-                headers.endStream && PseudoHeaders.validTrailers(h) &&
+                !s.tunnelEstablished && headers.endStream && PseudoHeaders.validTrailers(h) &&
                   s.contentLengthCheck.forall { case (expected, actual) => expected == actual }
               )
               .as(s.trailWith(h).void)
@@ -398,12 +433,12 @@ private[h2] class H2Stream[F[_]: Temporal](
                         else {
                           val method = request.flatMap(_.toOption).map(_.method)
                           val noContent = method.contains(org.http4s.Method.HEAD) ||
-                            resp.status.code == 204 || resp.status.code == 304
+                            !resp.status.isEntityAllowed
                           val tunnel =
                             method.contains(org.http4s.Method.CONNECT) && resp.status.isSuccess
                           val length =
-                            if (noContent) Some(0L) else if (tunnel) None else resp.contentLength
-                          initialMessage(length)(
+                            if (tunnel) None else if (noContent) Some(0L) else resp.contentLength
+                          initialMessage(length, tunnel)(
                             s.response.complete(Either.right(attribute(resp))).void >>
                               s.trailWith(List.empty).void.whenA(headers.endStream)
                           )
@@ -416,7 +451,9 @@ private[h2] class H2Stream[F[_]: Temporal](
                 s.request.tryGet.map {
                   case None =>
                     PseudoHeaders.headersToRequestNoBody(h).flatMap { req =>
-                      initialMessage(req.contentLength)(
+                      val length =
+                        if (req.method == org.http4s.Method.CONNECT) None else req.contentLength
+                      initialMessage(length)(
                         s.request.complete(Either.right(attribute(req))).void >>
                           s.trailWith(List.empty).void.whenA(headers.endStream)
                       )
@@ -831,6 +868,7 @@ private[h2] object H2Stream {
       unreadBytes: Int = 0,
       advertisedReadWindow: Long = 65535L,
       remoteReset: Boolean = false,
+      tunnelEstablished: Boolean = false,
   ) {
     override def toString: String =
       s"H2Stream.State(state=$state, writeWindow=$writeWindow, readWindow=$readWindow, contentLengthCheck=$contentLengthCheck)"

@@ -39,6 +39,13 @@ import H2Frame.Settings.ConnectionSettings.{default => defaultSettings}
 
 private[ember] object H2Server {
 
+  private[h2] def responseForRequest[F[_]](method: Method, response: Response[F]): Response[F] =
+    if (
+      response.status.code < 200 || response.status == Status.NoContent ||
+      method == Method.CONNECT && response.status.isSuccess
+    ) response.removeHeader[org.http4s.headers.`Content-Length`]
+    else response
+
   private[ember] def discardResponseBody[F[_]: Concurrent](body: EntityBody[F]): F[Unit] = {
     val F = Concurrent[F]
     // Keep cancellation masked while fs2 registers the body's resource scopes. Polling
@@ -236,17 +243,19 @@ private[ember] object H2Server {
         def respond(req: Request[Pure], stream: H2Stream[F]): F[Unit] =
           F.race(
             stream.awaitCancellation,
-            responseResource(httpApp(req.covary[F])).use { case (pushedResponse, beforeBody) =>
-              val noContent = req.method == Method.HEAD || !pushedResponse.status.isEntityAllowed
-              if (pushedResponse.status.code < 200) stream.rstStream(H2Error.InternalError)
-              else
-                stream.sendHeaders(
-                  PseudoHeaders.responseToHeaders(pushedResponse),
-                  endStream = noContent,
-                ) >>
-                  (stream.sendMessageBody(pushedResponse, beforeBody) >> stream.sendTrailerHeaders(
-                    pushedResponse
-                  )).unlessA(noContent)
+            responseResource(httpApp(req.covary[F]).map(responseForRequest(req.method, _))).use {
+              case (pushedResponse, beforeBody) =>
+                val noContent = req.method == Method.HEAD || !pushedResponse.status.isEntityAllowed
+                if (pushedResponse.status.code < 200) stream.rstStream(H2Error.InternalError)
+                else
+                  stream.sendHeaders(
+                    PseudoHeaders.responseToHeaders(pushedResponse),
+                    endStream = noContent,
+                  ) >>
+                    (stream.sendMessageBody(pushedResponse, beforeBody) >> stream
+                      .sendTrailerHeaders(
+                        pushedResponse
+                      )).unlessA(noContent)
             },
           ).void
 
@@ -280,19 +289,22 @@ private[ember] object H2Server {
             permit.use { _ =>
               for {
                 req <- stream.getRequest.map(_.covary[F].withBodyStream(stream.readBody))
-                _ <- responseResource(httpApp(req)).use { case (resp, beforeBody) =>
-                  val noContent = req.method == Method.HEAD || !resp.status.isEntityAllowed
-                  if (resp.status.code < 200) stream.rstStream(H2Error.InternalError)
-                  else
-                    fulfillPushPromises(resp).whenA(noContent) >> stream.sendHeaders(
-                      PseudoHeaders.responseToHeaders(resp),
-                      endStream = noContent,
-                    ) >>
-                      fulfillPushPromises(resp).unlessA(noContent) >>
-                      (stream.sendMessageBody(resp, beforeBody) >> stream.sendTrailerHeaders(
-                        resp
-                      ))
-                        .unlessA(noContent)
+                _ <- responseResource(httpApp(req).map(responseForRequest(req.method, _))).use {
+                  case (resp, beforeBody) =>
+                    val tunnel = req.method == Method.CONNECT && resp.status.isSuccess
+                    val noContent =
+                      !tunnel && (req.method == Method.HEAD || !resp.status.isEntityAllowed)
+                    if (resp.status.code < 200) stream.rstStream(H2Error.InternalError)
+                    else
+                      fulfillPushPromises(resp).whenA(noContent) >> stream.sendHeaders(
+                        PseudoHeaders.responseToHeaders(resp),
+                        endStream = noContent,
+                      ) >>
+                        fulfillPushPromises(resp).unlessA(noContent) >>
+                        (stream.sendMessageBody(resp, beforeBody) >> stream.sendTrailerHeaders(
+                          resp
+                        ))
+                          .unlessA(noContent)
                 }
                 // Return unread body credit after completing an early response. RFC 9113,
                 // section 8.1 permits NO_ERROR when the request is still unfinished.

@@ -1569,4 +1569,129 @@ class H2StreamSuite extends Http4sSuite {
     }
   }
 
+  List("200", "204").foreach { status =>
+    test(s"CONNECT $status accepts tunnel DATA regardless of Content-Length and rejects trailers") {
+      for {
+        pair <- streamAndQueue(defaultSettings, H2Connection.ConnectionType.Client)
+        (stream, queue) = pair
+        _ <- stream.state.get.flatMap(
+          _.request.complete(Right(Request[fs2.Pure](method = org.http4s.Method.CONNECT)))
+        )
+        _ <- receiveFields(stream, List(":status" -> status, "content-length" -> "0"), false)
+        _ <- stream.receiveData(H2Frame.Data(1, ByteVector(1), None, false))
+        before <- drainFrames(queue)
+        _ <- receiveFields(stream, List("x-trailer" -> "value"), true)
+        frames <- drainFrames(queue)
+        body <- stream.readBody.compile.drain.attempt
+      } yield {
+        assertEquals(before, Vector.empty)
+        assertEquals(frames, Vector(H2Error.ProtocolError.toRst(1)))
+        assert(body.isLeft)
+      }
+    }
+  }
+
+  test("a server rejects request trailers once CONNECT establishes a tunnel") {
+    for {
+      pair <- streamAndQueue(defaultSettings)
+      (stream, queue) = pair
+      _ <- receiveFields(
+        stream,
+        List(":method" -> "CONNECT", ":authority" -> "localhost:443", "content-length" -> "0"),
+        false,
+      )
+      _ <- stream.sendHeaders(NonEmptyList.one((":status", "200", false)), false)
+      _ <- stream.receiveData(H2Frame.Data(1, ByteVector(1), None, false))
+      _ <- receiveFields(stream, List("x-trailer" -> "value"), true)
+      frames <- drainFrames(queue)
+    } yield assertEquals(
+      frames.collect { case reset: H2Frame.RstStream => reset },
+      Vector(H2Error.ProtocolError.toRst(1)),
+    )
+  }
+
+  test("an unsuccessful CONNECT response retains HTTP body and trailer framing") {
+    for {
+      pair <- streamAndQueue(defaultSettings, H2Connection.ConnectionType.Client)
+      (stream, queue) = pair
+      _ <- stream.state.get.flatMap(
+        _.request.complete(Right(Request[fs2.Pure](method = org.http4s.Method.CONNECT)))
+      )
+      _ <- receiveFields(stream, List(":status" -> "400", "content-length" -> "1"), false)
+      _ <- stream.receiveData(H2Frame.Data(1, ByteVector(1), None, false))
+      _ <- receiveFields(stream, List("x-trailer" -> "value"), true)
+      body <- stream.readBody.compile.toVector
+      frames <- drainFrames(queue)
+    } yield {
+      assertEquals(body, Vector[Byte](1))
+      assertEquals(frames, Vector.empty)
+    }
+  }
+
+  test("outgoing CONNECT DATA is not bounded by request Content-Length") {
+    for {
+      pair <- streamAndQueue(defaultSettings, H2Connection.ConnectionType.Client)
+      (stream, queue) = pair
+      request = Request[IO](method = org.http4s.Method.CONNECT)
+        .withBodyStream(Stream.emit(1.toByte))
+        .putHeaders("Content-Length" -> "0")
+      _ <- stream.sendMessageBody(request)
+      frames <- drainFrames(queue)
+    } yield {
+      val data = frames.collect { case data: H2Frame.Data => data }
+      assertEquals(data.foldLeft(ByteVector.empty)(_ ++ _.data), ByteVector(1))
+      assert(data.exists(_.endStream))
+    }
+  }
+
+  test("outgoing tunnel trailers are rejected before encoding") {
+    for {
+      pair <- streamAndQueue(defaultSettings)
+      (stream, queue) = pair
+      _ <- stream.state.get.flatMap(
+        _.request.complete(Right(Request[fs2.Pure](method = org.http4s.Method.CONNECT)))
+      )
+      _ <- stream.sendHeaders(NonEmptyList.one((":status", "200", false)), false)
+      result <- stream
+        .sendTrailerHeaders(
+          Response[IO]().withAttribute(
+            org.http4s.Message.Keys.TrailerHeaders[IO],
+            IO.pure(Headers("x-trailer" -> "value")),
+          )
+        )
+        .attempt
+      frames <- drainFrames(queue)
+    } yield {
+      assert(result.isLeft)
+      assertEquals(frames.collect { case _: H2Frame.Headers => () }, Vector(()))
+      assertEquals(frames.collect { case reset: H2Frame.RstStream => reset }, Vector(H2Error.InternalError.toRst(1)))
+    }
+  }
+
+  test("205 responses cannot contain DATA") {
+    for {
+      pair <- streamAndQueue(defaultSettings, H2Connection.ConnectionType.Client)
+      (stream, queue) = pair
+      _ <- receiveFields(stream, List(":status" -> "205"), false)
+      _ <- stream.receiveData(H2Frame.Data(1, ByteVector(1), None, true))
+      frames <- drainFrames(queue)
+    } yield assertEquals(frames, Vector(H2Error.ProtocolError.toRst(1)))
+  }
+
+  test("a failed outgoing trailer effect resets the stream and releases the response waiter") {
+    for {
+      pair <- streamAndQueue(defaultSettings, H2Connection.ConnectionType.Client)
+      (stream, queue) = pair
+      failure = new RuntimeException("trailer effect failed")
+      request = Request[IO]().withAttribute(org.http4s.Message.Keys.TrailerHeaders[IO], IO.raiseError[Headers](failure))
+      result <- stream.sendTrailerHeaders(request).attempt
+      response <- stream.getResponse.attempt.timeout(1.second)
+      frames <- drainFrames(queue)
+    } yield {
+      assertEquals(result, Left(failure))
+      assert(response.isLeft)
+      assertEquals(frames, Vector(H2Error.InternalError.toRst(1)))
+    }
+  }
+
 }
