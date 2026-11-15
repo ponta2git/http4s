@@ -7,7 +7,7 @@ repository does not publish a binary artifact for the patch.
 ## Fixed source reference
 
 - Upstream base: `v0.23.38`
-- Patch branch: `master`
+- Review branch: `codex/http2-connection-info`
 - Original patch commits: `7a01600fc0`, `3935c2a53b`, `02db430fe0`, `2e264bc298`
 
 The patch is not an official http4s release. Consumers should use the fixed
@@ -47,8 +47,8 @@ completed response when it receives the subsequent `NO_ERROR` reset.
 git clone https://github.com/ponta2git/http4s.git
 cd http4s
 git checkout --detach <pinned-commit-sha>
-sbt '++3.3.6' ember-core/test server/test ember-server/test tests/test
-sbt '++3.3.6' core/mimaReportBinaryIssues server/mimaReportBinaryIssues \
+sbt '++3.3.8' ember-core/test server/test ember-server/test tests/test
+sbt '++3.3.8' core/mimaReportBinaryIssues server/mimaReportBinaryIssues \
   ember-core/mimaReportBinaryIssues ember-server/mimaReportBinaryIssues
 ```
 
@@ -191,3 +191,78 @@ Validation of the follow-up:
   artifacts. The original `run.sh` also passed all three lifecycle/HEAD probes.
   The scripts accept the clean commit-derived version as their first argument;
   the temporary validation version was `0.23.37-momo-settings-ack-validation-SNAPSHOT`.
+
+## HTTP/1.1 and HTTP/2 review on 0.23.38 (2026-11-15)
+
+The upstream base is now [v0.23.38](https://github.com/http4s/http4s/releases/tag/v0.23.38)
+(`24f8d91ff6`), merged with both parents retained in Git. The fork version and
+MiMa baseline are `0.23.38`; the build's own http4s dependencies also use
+`0.23.38`. Scala 3 follows upstream at `3.3.8`.
+
+The merge retains the upstream security corrections outside Ember, including
+cookie isolation and bounds, SSE rendering, multipart limits, WebSocket limits,
+and static-content path checks. Within Ember, upstream consumption-based
+connection receive credit and unread-body cleanup are integrated with the
+fork's existing stream state machine, resource ownership, deferred HPACK
+encoding, control queue, and graceful shutdown. A dedicated credit sender
+replenishes connection and stream windows without blocking body consumers.
+
+The additional review used [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html),
+[RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html), and
+[RFC 9113](https://www.rfc-editor.org/rfc/rfc9113.html).
+
+| Area | Correction | RFC sections |
+| --- | --- | --- |
+| HTTP/1 field syntax | Reject invalid field-name tokens and repeated chunked transfer coding, including across field lines. The upstream rejection of bare CR/LF, control octets, and contradictory response framing is retained. | 9110 §§5.1, 5.5; 9112 §§5, 6.1, 6.3 |
+| HTTP/1 chunk parsing | Enforce the chunk-header limit even when a complete oversized header arrives in one read. Validate extensions, including legal whitespace, quoted values, and obs-text. | 9112 §7.1.1 |
+| HTTP/1 routing | Validate Host presence, uniqueness, and syntax before dispatch. Absolute-form targets determine Host. Preserve origin-form paths beginning with `//`, recognize OPTIONS asterisk-form and CONNECT authority-form, and reject fragments and invalid target forms. | 9112 §§3.2–3.3 |
+| HTTP/1 request encoding | Emit the appropriate CONNECT or OPTIONS target, use default HTTP/HTTPS ports for CONNECT, exclude userinfo from generated Host, and emit an empty Host when an HTTP/1.1 target lacks authority (including Unix sockets). | 9112 §3.2 |
+| HTTP/1 message framing | Never emit Content-Length alongside Transfer-Encoding; retain chunk terminators for explicitly chunked empty messages and frame streamed GET/DELETE content. Suppress content and trailers for bodyless responses, finalize their resources, and explicitly frame 205 and custom bodyless statuses with Content-Length: 0. | 9110 §§8.6, 15.3.6; 9112 §§6.1–6.3 |
+| HTTP/1 response sequences | Consume interim 100/103 responses before returning the final response, including fragmented and HEAD sequences. Retain HEAD read-ahead for interim responses, but refuse connection reuse if a final HEAD response has unsolicited buffered bytes. Keep switched/upgraded connections out of the HTTP pool. | 9110 §15.2; 9112 §§6.3, 9.3 |
+| HTTP/2 connection preface | Reject a malformed PRIORITY frame before initial SETTINGS, even though it would otherwise be a stream error. Queue initial SETTINGS before all control replies so an ACK cannot overtake it. | 9113 §3.4 |
+| HTTP/2 outbound content | Count bytes while streaming and reset on a Content-Length mismatch; do not send excess DATA or normal END_STREAM for a truncated message. Remove Content-Length where response semantics prohibit it. | 9110 §8.6; 9113 §8.1.1 |
+| HTTP/2 CONNECT and trailers | Treat successful CONNECT DATA as tunnel bytes, independent of HTTP content-length and no-content status rules. Reject trailing HEADERS on an established tunnel. Reset and release response waiters if outgoing trailer generation fails. Reject content in ordinary 205 responses. | 9110 §§9.3.6, 15.3.6; 9113 §8.5 |
+
+The changes stay within the existing Ember parser/encoder, connection, and
+stream modules. They do not introduce a second transport, buffering of complete
+bodies, or a new public API. HTTP/1 CONNECT request-target support does not add
+an HTTP/1 duplex-tunnel takeover API; that remains outside Ember's current
+client/server interface. This is a regression-backed review of the implemented
+HTTP/1.1 and HTTP/2 paths, not a certification of every optional RFC feature.
+
+MiMa checks against 0.23.38 pass for core, server, client, ember-core,
+ember-server, and ember-client. The upstream `Data.flowControlSize` accessor is
+retained as an alias. Seven exact filters cover generated positional accessors
+and a constructor under `private[h2]` companions whose internal representation
+differs from upstream; no new public-API or wildcard exclusion was added.
+
+Validation:
+
+- Scala 3.3.8 JVM: Ember core/server/client passed 371/69/42 tests (482 total;
+  two pre-existing ignored core tests). The upstream SSE, multipart, WebSocket,
+  CookieJar, and Webjar regression suites passed another 476 tests.
+- Scala 2.13.18 JVM: all 371 Ember core tests and 25 client-helper tests passed.
+- Scala.js, Scala 3.3.8: 247 parser, encoder, connection, and stream tests passed.
+- Scala Native, Scala 3.3.8: Ember core compiled successfully.
+- Scala 2.12.21 JVM: Ember core/server/client production and test sources compiled.
+- MiMa passed for all six modules listed above. Formatting and diff-whitespace
+  checks passed. No external h2spec run was performed.
+
+Reproduce the protocol, compatibility, and platform checks:
+
+```bash
+sbt '++3.3.8' ember-core/test ember-server/test ember-client/test \
+  core/mimaReportBinaryIssues server/mimaReportBinaryIssues client/mimaReportBinaryIssues \
+  ember-core/mimaReportBinaryIssues ember-server/mimaReportBinaryIssues \
+  ember-client/mimaReportBinaryIssues
+sbt '++3.3.8' \
+  'tests/testOnly org.http4s.ServerSentEventSpec org.http4s.multipart.MultipartParserSuite org.http4s.websocket.WebSocketSuite' \
+  'client/testOnly org.http4s.client.middleware.CookieJarSuite' \
+  'server/testOnly org.http4s.server.staticcontent.WebjarServiceSuite'
+sbt '++2.13.18' ember-core/test \
+  'ember-client/testOnly org.http4s.ember.client.internal.ClientHelpersSuite'
+sbt '++3.3.8' \
+  'ember-coreJS/testOnly org.http4s.ember.core.ParserSuite org.http4s.ember.core.EncoderSuite org.http4s.ember.core.h2.H2ConnectionSuite org.http4s.ember.core.h2.H2StreamSuite' \
+  ember-coreNative/compile
+sbt '++2.12.21' ember-core/Test/compile ember-server/Test/compile ember-client/Test/compile
+```
