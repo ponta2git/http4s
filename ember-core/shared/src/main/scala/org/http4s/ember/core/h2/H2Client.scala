@@ -295,14 +295,9 @@ private[ember] class H2Client[F[_]](
         .onError { case e => logger.info(e)(s"Server Connection Processing Halted") } // Idle etc.
     }
 
-    def processSettings(h2: H2Connection[F]): F[Unit] = {
-      val localSetts = H2Frame.Settings.ConnectionSettings.toSettings(localSettings)
-      h2.outgoing.offer(H2Write.one(localSetts))
-    }
-
     for {
       h2 <- Resource.eval(createH2Connection)
-      _ <- Resource.eval(processSettings(h2))
+      _ <- Resource.eval(h2.sendInitialSettings)
       _ <- h2.readLoop.background
       _ <- h2.writeLoop.compile.drain.background
       _ <- clearClosed(h2).background

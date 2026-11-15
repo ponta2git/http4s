@@ -1119,6 +1119,46 @@ class H2ConnectionSuite extends Http4sSuite {
     }
   }
 
+  List(H2Connection.ConnectionType.Client, H2Connection.ConnectionType.Server).foreach { role =>
+    test(s"$role initial SETTINGS precede control replies queued before the writer starts") {
+      val settings = H2Frame.Settings.ConnectionSettings.default
+      for {
+        controls <- Queue.unbounded[IO, H2Write[IO]]
+        written <- Ref[IO].of(ByteVector.empty)
+        pingWritten <- Deferred[IO, Unit]
+        socket <- testSocket(
+          frameBytes(H2Frame.Settings(0, false, Nil), H2Frame.Ping.default),
+          bytes =>
+            written.update(_ ++ bytes.toByteVector) >>
+              pingWritten
+                .complete(())
+                .void
+                .whenA(decodeFrames(bytes.toByteVector).contains(H2Frame.Ping.ack)),
+        )
+        h2 <- mkConnection(
+          settings,
+          ByteVector.empty,
+          role,
+          socketOverride = Some(socket),
+          handshakeComplete = false,
+          controlOverride = Some(controls),
+        )
+        _ <- h2.sendInitialSettings
+        // Force the reader to enqueue all replies before the writer is scheduled.
+        _ <- h2.readLoop
+        _ <- h2.writeLoop.compile.drain.background.use(_ => pingWritten.get.timeout(2.seconds))
+        bytes <- written.get
+      } yield assertEquals(
+        decodeFrames(bytes),
+        Vector(
+          H2Frame.Settings.ConnectionSettings.toSettings(settings),
+          H2Frame.Settings.Ack,
+          H2Frame.Ping.ack,
+        ),
+      )
+    }
+  }
+
   test("unsolicited server HEADERS cannot open an unreserved push stream") {
     for {
       hpack <- Hpack.create[IO](1024)

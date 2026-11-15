@@ -63,6 +63,12 @@ private[h2] class H2Connection[F[_]](
 
   private val controlQueue = control.getOrElse(outgoing)
 
+  /** Queue the connection preface before starting either loop. Control replies use the
+    * same FIFO, so they cannot overtake the mandatory initial SETTINGS frame.
+    */
+  def sendInitialSettings: F[Unit] =
+    controlQueue.offer(H2Write.one(H2Frame.Settings.ConnectionSettings.toSettings(localSettings)))
+
   private[this] def addrStr = address.toString
 
   private[this] val maxHeaderBlockSize: Long =

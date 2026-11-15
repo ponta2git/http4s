@@ -1664,7 +1664,10 @@ class H2StreamSuite extends Http4sSuite {
     } yield {
       assert(result.isLeft)
       assertEquals(frames.collect { case _: H2Frame.Headers => () }, Vector(()))
-      assertEquals(frames.collect { case reset: H2Frame.RstStream => reset }, Vector(H2Error.InternalError.toRst(1)))
+      assertEquals(
+        frames.collect { case reset: H2Frame.RstStream => reset },
+        Vector(H2Error.InternalError.toRst(1)),
+      )
     }
   }
 
@@ -1683,7 +1686,8 @@ class H2StreamSuite extends Http4sSuite {
       pair <- streamAndQueue(defaultSettings, H2Connection.ConnectionType.Client)
       (stream, queue) = pair
       failure = new RuntimeException("trailer effect failed")
-      request = Request[IO]().withAttribute(org.http4s.Message.Keys.TrailerHeaders[IO], IO.raiseError[Headers](failure))
+      request = Request[IO]()
+        .withAttribute(org.http4s.Message.Keys.TrailerHeaders[IO], IO.raiseError[Headers](failure))
       result <- stream.sendTrailerHeaders(request).attempt
       response <- stream.getResponse.attempt.timeout(1.second)
       frames <- drainFrames(queue)

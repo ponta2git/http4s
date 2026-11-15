@@ -346,11 +346,9 @@ private[ember] object H2Server {
         .drain
         .onError { case e => logger.error(e)(s"Server Connection Processing Halted") }
 
-    val settingsFrame = H2Frame.Settings.ConnectionSettings.toSettings(localSettings)
-
     for {
       h2 <- Resource.eval(initH2Connection)
-      _ <- Resource.eval(h2.outgoing.offer(H2Write.one(settingsFrame)))
+      _ <- Resource.eval(h2.sendInitialSettings)
       _ <- h2.writeLoop.compile.drain.background
       _ <- h2.readLoop.background
       maxStreams <- Resource.eval(
