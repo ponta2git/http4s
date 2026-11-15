@@ -23,6 +23,8 @@ import cats.syntax.all._
 import fs2._
 import org.http4s.syntax.literals._
 
+import scala.annotation.nowarn
+
 class EncoderSuite extends Http4sSuite {
   List(Method.GET, Method.DELETE).foreach { method =>
     test(s"frame unknown-length $method content with chunked encoding") {
@@ -82,6 +84,7 @@ class EncoderSuite extends Http4sSuite {
 
   List("Content-Length" -> "3", "Transfer-Encoding" -> "chunked").foreach { framing =>
     test(s"custom bodyless status replaces $framing with an empty framed response") {
+      @nowarn("cat=deprecation")
       val response = Response[IO](Status(200, "OK", isEntityAllowed = false))
         .putHeaders(framing)
         .withBodyStream(Stream.raiseError[IO](new AssertionError("suppressed content evaluated")))
@@ -103,6 +106,7 @@ class EncoderSuite extends Http4sSuite {
     }
 
     test(s"HEAD preserves $framing metadata for a custom bodyless status") {
+      @nowarn("cat=deprecation")
       val response = Response[IO](Status(200, "OK", isEntityAllowed = false))
         .putHeaders(framing)
         .withBodyStream(Stream.raiseError[IO](new AssertionError("HEAD content evaluated")))

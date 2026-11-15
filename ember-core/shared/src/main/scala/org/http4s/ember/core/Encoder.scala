@@ -170,11 +170,13 @@ private[ember] object Encoder {
           val authority = req.uri.authority.map(_.copy(userInfo = None).renderString)
           // HTTP/1.1 requires Host even when the target has no authority, such as
           // requests over Unix sockets (RFC 9112, 3.2).
-          if (authority.isDefined || req.httpVersion >= HttpVersion.`HTTP/1.1`)
+          if (authority.isDefined || req.httpVersion >= HttpVersion.`HTTP/1.1`) {
             stringBuilder
               .append("Host: ")
               .append(authority.getOrElse(""))
               .append(CRLF)
+            ()
+          }
         }
 
         // Apply each header followed by a CRLF
