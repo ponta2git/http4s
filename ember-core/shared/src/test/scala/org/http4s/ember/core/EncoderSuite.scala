@@ -80,6 +80,39 @@ class EncoderSuite extends Http4sSuite {
       }
   }
 
+  List("Content-Length" -> "3", "Transfer-Encoding" -> "chunked").foreach { framing =>
+    test(s"custom bodyless status replaces $framing with an empty framed response") {
+      val response = Response[IO](Status(200, "OK", isEntityAllowed = false))
+        .putHeaders(framing)
+        .withBodyStream(Stream.raiseError[IO](new AssertionError("suppressed content evaluated")))
+        .withTrailerHeaders(IO.raiseError(new AssertionError("suppressed trailers evaluated")))
+      for {
+        bytes <- Encoder.respToBytes(response).compile.to(Array)
+        parsed <- Parser.Response.parser[IO](4096)(
+          bytes,
+          IO.raiseError(new AssertionError("bodyless response required more bytes")),
+        )
+        body <- parsed._1.body.compile.toVector
+        rest <- parsed._2
+      } yield {
+        assertEquals(parsed._1.contentLength, Some(0L))
+        assert(!parsed._1.isChunked)
+        assertEquals(body, Vector.empty[Byte])
+        assertEquals(rest.map(_.toVector), Some(Vector.empty[Byte]))
+      }
+    }
+
+    test(s"HEAD preserves $framing metadata for a custom bodyless status") {
+      val response = Response[IO](Status(200, "OK", isEntityAllowed = false))
+        .putHeaders(framing)
+        .withBodyStream(Stream.raiseError[IO](new AssertionError("HEAD content evaluated")))
+      Helpers.encodeResponseRig(Request[IO](Method.HEAD), response).map { wire =>
+        assert(wire.contains(s"${framing._1}: ${framing._2}\n"), wire)
+        assertEquals(wire.indexOf("\n\n"), wire.length - 2)
+      }
+    }
+  }
+
   test("OPTIONS preserves the asterisk-form target") {
     val request = Request[IO](Method.OPTIONS, Uri(path = Uri.Path.Asterisk))
     Helpers

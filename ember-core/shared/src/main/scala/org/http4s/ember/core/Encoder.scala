@@ -57,9 +57,12 @@ private[ember] object Encoder {
       resp.status == Status.NotModified
     val prohibitFraming =
       resp.status.responseClass == Status.Informational || resp.status == Status.NoContent
-    val resetContent = resp.status == Status.ResetContent
+    // A custom bodyless status still requires message framing, unlike 1xx,
+    // 204 and 304. HEAD retains the corresponding representation metadata.
+    val zeroLengthContent = resp.status == Status.ResetContent ||
+      (!isHead && !resp.status.isEntityAllowed && !prohibitFraming && resp.status != Status.NotModified)
     val hasTransferEncoding = resp.headers.headers.exists(_.name == `Transfer-Encoding`.name)
-    var chunked = resp.isChunked && !prohibitFraming && !resetContent
+    var chunked = resp.isChunked && !prohibitFraming && !zeroLengthContent
     val initSection = {
       var appliedContentLength = false
       val stringBuilder = new StringBuilder()
@@ -75,7 +78,7 @@ private[ember] object Encoder {
       resp.headers.foreach { h =>
         val framing = h.name == `Content-Length`.name || h.name == `Transfer-Encoding`.name
         if (
-          h.isNameValid && !(framing && (prohibitFraming || resetContent)) &&
+          h.isNameValid && !(framing && (prohibitFraming || zeroLengthContent)) &&
           !(hasTransferEncoding && h.name == `Content-Length`.name)
         ) {
           appliedContentLength = appliedContentLength || h.name == `Content-Length`.name
@@ -94,7 +97,7 @@ private[ember] object Encoder {
         isHead || resp.status.responseClass == Status.Informational ||
           resp.status == Status.NoContent || resp.status == Status.NotModified
       if (
-        resetContent || (!hasTransferEncoding && !appliedContentLength && isEmptyBody && !skipFramingHeader)
+        zeroLengthContent || (!hasTransferEncoding && !appliedContentLength && isEmptyBody && !skipFramingHeader)
       ) {
         stringBuilder.append(zeroContentLengthRaw).append(CRLF)
         chunked = false
