@@ -34,6 +34,7 @@ import cats.syntax.all._
 import fs2._
 import org.http4s.internal.CharPredicate
 import org.http4s.internal.appendSanitized
+import org.http4s.internal.parsing.CommonRules
 import scodec.bits.ByteVector
 
 import java.nio.charset.StandardCharsets
@@ -73,10 +74,11 @@ private[ember] object ChunkedEncoding {
             case Left(header) =>
               val nh = header ++ bv
               val endOfHeader = nh.indexOfSlice(crlf)
-              if (endOfHeader < 0 && nh.size > maxChunkHeaderSize)
+              val headerSize = if (endOfHeader < 0) nh.size else endOfHeader + crlf.size
+              if (headerSize > maxChunkHeaderSize)
                 Pull.raiseError[F](
                   EmberException.ChunkedEncodingError(
-                    s"Failed to get Chunk header. Size exceeds max($maxChunkHeaderSize) : ${nh.size} ${nh.decodeUtf8}"
+                    s"Chunk header size $headerSize exceeds max($maxChunkHeaderSize)"
                   )
                 )
               else if (endOfHeader < 0) go(Left(nh), ByteVector.empty)
@@ -196,13 +198,21 @@ private[ember] object ChunkedEncoding {
     Chunk.array(stringBuilder.toString.getBytes(StandardCharsets.ISO_8859_1))
   }
 
-  /** yields to size of header in case the chunked header was succesfully parsed, else yields to None */
-  private def readChunkedHeader(hdr: ByteVector): Option[Long] =
-    hdr.decodeUtf8.toOption.flatMap { s =>
-      val size = s.takeWhile(_ != ';') // ignore any chunk-ext
-      if (size.nonEmpty && size.forall(CharPredicate.HexDigit))
-        try Some(java.lang.Long.parseLong(size, 16))
-        catch { case NonFatal(_) => None }
-      else None
-    }
+  private val chunkExtensions = {
+    import cats.parse.Parser.char
+    import CommonRules._
+
+    val value = (bws.with1 *> char('=') *> bws *> token.orElse(quotedString)).backtrack
+    (bws.with1 *> char(';') *> bws *> token *> value.?).rep0.void
+  }
+
+  /** Parse the size and validate, but otherwise ignore, chunk extensions (RFC 9112, 7.1.1). */
+  private def readChunkedHeader(hdr: ByteVector): Option[Long] = {
+    val line = new String(hdr.toArray, StandardCharsets.ISO_8859_1)
+    val (size, extensions) = line.span(CharPredicate.HexDigit)
+    if (size.nonEmpty && chunkExtensions.parseAll(extensions).isRight)
+      try Some(java.lang.Long.parseLong(size, 16))
+      catch { case NonFatal(_) => None }
+    else None
+  }
 }

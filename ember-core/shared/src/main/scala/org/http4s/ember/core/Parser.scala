@@ -152,7 +152,9 @@ private[ember] object Parser {
               val hName = name // copy var to val
               name = null // set name back to null
               val newHeader = Header.Raw(CIString(hName), hValue) // create header
-              if (hName.equalsIgnoreCase(contentLengthS)) { // Check if this is content-length.
+              if (!newHeader.isNameValid)
+                progress = Progress.Errored(InvalidHeaderName)
+              else if (hName.equalsIgnoreCase(contentLengthS)) { // Check if this is content-length.
                 if (hValue.isEmpty || !hValue.forall(CharPredicate.Digit))
                   // RFC 9110 8.6: Content-Length = 1*DIGIT. Anything else (sign
                   // prefix, hex, whitespace, list) is a framing ambiguity and
@@ -182,7 +184,12 @@ private[ember] object Parser {
                 // other token (in any Transfer-Encoding field-line) is a framing
                 // ambiguity and a request-smuggling differential.
                 val codings = hValue.split(',')
-                if (codings.isEmpty || codings.exists(c => !c.trim.equalsIgnoreCase(chunkedS)))
+                // Chunked may only be applied once, including across repeated
+                // field lines (RFC 9112, 6.1).
+                if (
+                  chunked || codings.length != 1 ||
+                  !codings(0).trim.equalsIgnoreCase(chunkedS)
+                )
                   progress = Progress.Errored(UnsupportedTransferEncoding)
                 else
                   chunked = true
@@ -227,6 +234,9 @@ private[ember] object Parser {
 
     case object InvalidHeaderWhitespace extends Exception with NoStackTrace {
       override val getMessage = "InvalidHeaderWhitespace"
+    }
+    case object InvalidHeaderName extends Exception with NoStackTrace {
+      override val getMessage = "InvalidHeaderName"
     }
     case object DuplicateContentLength extends Exception with NoStackTrace {
       override val getMessage = "DuplicateContentLength"
@@ -484,7 +494,7 @@ private[ember] object Parser {
 
         resp <-
           if (discardBody) {
-            (baseResp -> none[Array[Byte]].pure[F]).pure[F]
+            (baseResp -> finalBuffer.some.pure[F]).pure[F]
           } else if (expectNoBody(prelude.status)) {
             (baseResp -> finalBuffer.some.pure[F]).pure[F]
           } else if (headerP.chunked) {

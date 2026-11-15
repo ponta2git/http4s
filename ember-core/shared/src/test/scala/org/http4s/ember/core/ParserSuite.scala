@@ -706,9 +706,10 @@ class ParserSuite extends Http4sSuite {
       _ <- chunked("Transfer-Encoding: chunked").assertEquals(true)
       _ <- chunked("Transfer-Encoding: Chunked").assertEquals(true)
       _ <- chunked("Transfer-Encoding: CHUNKED").assertEquals(true)
-      _ <- chunked("Transfer-Encoding: chunked\nTransfer-Encoding: chunked").assertEquals(true)
       _ <- List(
         "Transfer-Encoding: notchunked",
+        "Transfer-Encoding: chunked, chunked",
+        "Transfer-Encoding: chunked\nTransfer-Encoding: chunked",
         "Transfer-Encoding: gzip, chunked",
         "Transfer-Encoding: chunked, gzip",
         "Transfer-Encoding: identity\nTransfer-Encoding: chunked",
@@ -829,12 +830,87 @@ class ParserSuite extends Http4sSuite {
       }
   }
 
-  private def decodeChunked(body: String): IO[String] =
+  private def parseHeaderFragments(headers: String, chunkSize: Int): IO[Parser.HeaderP] =
+    Helpers
+      .taking[IO, Byte](
+        Stream
+          .chunk(Chunk.array(headers.getBytes(StandardCharsets.ISO_8859_1)))
+          .chunkN(chunkSize)
+          .unchunks
+      )
+      .flatMap { read =>
+        Parser.MessageP
+          .recurseFind(Array.emptyByteArray, read, 4096, Parser.HeaderP.ParserState.initial)(
+            (state, bytes) => Parser.HeaderP.parse[IO](bytes, 4096, state)
+          )(_.idx)
+          .map(_._1)
+      }
+
+  test("HeaderP rejects empty and non-token field names across reads") {
+    List("", "a(b", "a)b", "a@b", "a,b", "a;b", "a=b", "a[b", "a]b", "a?b", "a/b", "a\\b", "a\"b", "a{b", "a}b")
+      .traverse_ { name =>
+        List(1, 4096).traverse_ { chunkSize =>
+          parseHeaderFragments(s"$name: value\r\n\r\n", chunkSize)
+            .intercept[ParseHeadersError]
+        }
+      }
+  }
+
+  test("HeaderP preserves valid token names and opaque field octets across reads") {
+    val name = "!#$%&'*+-.^_`|~012abcXYZ"
+    List(1, 4096).traverse_ { chunkSize =>
+      parseHeaderFragments(s"$name: \tvalue\u00ff\t\r\n\r\n", chunkSize)
+        .map(_.headers.headers)
+        .assertEquals(List(Header.Raw(CIString(name), "value\u00ff")))
+    }
+  }
+
+  test("HeaderP rejects repeated chunked coding across reads") {
+    List("Transfer-Encoding: chunked, Chunked", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked")
+      .traverse_ { headers =>
+        List(1, 4096).traverse_ { chunkSize =>
+          parseHeaderFragments(s"$headers\r\n\r\n", chunkSize).intercept[ParseHeadersError]
+        }
+      }
+  }
+
+  test("Response.parser preserves read-ahead after a response to HEAD") {
+    val next = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n"
+    val raw = s"HTTP/1.1 103 Early Hints\r\n\r\n$next".getBytes(StandardCharsets.ISO_8859_1)
+    for {
+      interim <- Parser.Response.parser[IO](4096, discardBody = true)(raw, IO.pure(None))
+      remaining <- interim._2
+      finalResponse <- Parser.Response.parser[IO](4096, discardBody = true)(
+        remaining.get,
+        IO.pure(None),
+      )
+      rest <- finalResponse._2
+      body <- finalResponse._1.body.compile.toVector
+    } yield {
+      assertEquals(interim._1.status, Status.EarlyHints)
+      assertEquals(new String(remaining.get, StandardCharsets.ISO_8859_1), next)
+      assertEquals(finalResponse._1.status, Status.Ok)
+      assertEquals(rest.map(_.toVector), Some(Vector.empty[Byte]))
+      assertEquals(body, Vector.empty[Byte])
+    }
+  }
+
+  private def decodeChunked(
+      body: String,
+      maxChunkHeaderSize: Int = 4096,
+      chunkSize: Int = 4096,
+  ): IO[String] =
     for {
       trailers <- Deferred[IO, Headers]
       rest <- Ref.of[IO, Option[Array[Byte]]](None)
+      read <- Helpers.taking[IO, Byte](
+        Stream
+          .chunk(Chunk.array(body.getBytes(StandardCharsets.ISO_8859_1)))
+          .chunkN(chunkSize)
+          .unchunks
+      )
       out <- ChunkedEncoding
-        .decode[IO](body.getBytes(), IO.pure(None), 4096, 4096, trailers, rest)
+        .decode[IO](Array.emptyByteArray, read, 4096, maxChunkHeaderSize, trailers, rest)
         .through(text.utf8.decode)
         .compile
         .string
@@ -854,5 +930,33 @@ class ParserSuite extends Http4sSuite {
       decodeChunked("5\r\nhello\r\n\r\n0\r\n\r\n")
         .intercept[EmberException.ChunkedEncodingError] *>
       decodeChunked("5\r\nhello\r\n0\r\n\r\n").assertEquals("hello")
+  }
+
+  test("ChunkedEncoding bounds complete and fragmented chunk headers, excluding read-ahead") {
+    List(1, 4096).traverse_ { chunkSize =>
+      decodeChunked("5;name=value\r\nhello\r\n0\r\n\r\n", 13, chunkSize)
+        .intercept[EmberException.ChunkedEncodingError] *>
+        decodeChunked("5;name=value\r\nhello\r\n0\r\n\r\n", 14, chunkSize)
+          .assertEquals("hello")
+    }
+  }
+
+  test("ChunkedEncoding accepts BWS and quoted opaque chunk extensions across reads") {
+    List(1, 4096).traverse_ { chunkSize =>
+      decodeChunked(
+        "5 \t; name = \"opaque\u00ff;\\\"\" ; flag\r\nhello\r\n0 ; final = yes\r\n\r\n",
+        chunkSize = chunkSize,
+      ).assertEquals("hello")
+    }
+  }
+
+  test("ChunkedEncoding rejects malformed chunk extensions across reads") {
+    List("5;", "5;name=", "5;name=\"unterminated", "5;name=\"a\u0000b\"", "5;name=foo\nbar", "5;name=foo\rbar")
+      .traverse_ { header =>
+        List(1, 4096).traverse_ { chunkSize =>
+          decodeChunked(s"$header\r\nhello\r\n0\r\n\r\n", chunkSize = chunkSize)
+            .intercept[EmberException.ChunkedEncodingError]
+        }
+      }
   }
 }
