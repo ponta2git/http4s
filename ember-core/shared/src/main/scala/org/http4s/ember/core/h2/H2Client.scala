@@ -22,6 +22,7 @@ import cats.effect.syntax.all._
 import cats.syntax.all._
 import com.comcast.ip4s._
 import fs2._
+import fs2.concurrent.SignallingRef
 import fs2.io.net._
 import fs2.io.net.tls._
 import org.http4s.Uri.Authority
@@ -208,6 +209,7 @@ private[ember] class H2Client[F[_]](
           defaultSettings.initialWindowSize,
           defaultSettings.initialWindowSize,
         )
+        pendingReadCredit <- SignallingRef[F, Int](0)
         queue <- cats.effect.std.Queue.bounded[F, H2Write[F]](128)
         control <- cats.effect.std.Queue.bounded[F, H2Write[F]](128)
         hpack <- Hpack.create[F](
@@ -227,6 +229,7 @@ private[ember] class H2Client[F[_]](
         localSettings,
         ref,
         stateRef,
+        pendingReadCredit,
         queue,
         created,
         closed,
@@ -276,6 +279,7 @@ private[ember] class H2Client[F[_]](
             case Outcome.Errored(_) => stream.rstStream(H2Error.RefusedStream)
             case Outcome.Succeeded(f) => f
           }.attempt
+          _ <- stream.finish(H2Error.Cancel)
           out <- outE.liftTo[F]
         } yield out)
           .guarantee(h2.mapRef.update(_ - i))
@@ -291,14 +295,14 @@ private[ember] class H2Client[F[_]](
         .onError { case e => logger.info(e)(s"Server Connection Processing Halted") } // Idle etc.
     }
 
-    def processSettings: F[Unit] = {
+    def processSettings(h2: H2Connection[F]): F[Unit] = {
       val localSetts = H2Frame.Settings.ConnectionSettings.toSettings(localSettings)
-      socket.write(Chunk.byteVector(H2Frame.toByteVector(localSetts)))
+      h2.outgoing.offer(H2Write.one(localSetts))
     }
 
     for {
       h2 <- Resource.eval(createH2Connection)
-      _ <- Resource.eval(processSettings)
+      _ <- Resource.eval(processSettings(h2))
       _ <- h2.readLoop.background
       _ <- h2.writeLoop.compile.drain.background
       _ <- clearClosed(h2).background
@@ -343,7 +347,7 @@ private[ember] class H2Client[F[_]](
               .onError { case _ => connection.mapRef.update(_ - stream.id) }
           )
         )
-      )(stream => stream.rstStream(H2Error.Cancel) >> connection.mapRef.update(m => m - stream.id))
+      )(stream => stream.finish(H2Error.Cancel) >> connection.mapRef.update(m => m - stream.id))
       _ <- (stream.sendMessageBody(req) >> stream.sendTrailerHeaders(req)).background
       resp <- Resource.eval(stream.getResponse).map(_.covary[F].withBodyStream(stream.readBody))
     } yield resp

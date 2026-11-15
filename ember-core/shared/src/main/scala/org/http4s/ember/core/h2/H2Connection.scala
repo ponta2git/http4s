@@ -19,11 +19,13 @@ package org.http4s.ember.core.h2
 import cats._
 import cats.effect._
 import cats.effect.kernel.Outcome
+import cats.effect.std.Semaphore
 import cats.effect.syntax.all._
 import cats.syntax.all._
 import com.comcast.ip4s.GenSocketAddress
 import fs2._
 import fs2.concurrent.Channel
+import fs2.concurrent.SignallingRef
 import fs2.io.net.Socket
 import org.http4s.ember.core.EmberException
 import org.http4s.ember.core.h2.H2Connection.ContinuationProgress
@@ -44,6 +46,7 @@ private[h2] class H2Connection[F[_]](
     localSettings: H2Frame.Settings.ConnectionSettings,
     val mapRef: Ref[F, Map[Int, H2Stream[F]]],
     val state: Ref[F, H2Connection.State[F]], // odd if client, even if server
+    val pendingReadCredit: SignallingRef[F, Int],
     val outgoing: cats.effect.std.Queue[F, H2Write[F]],
     // val outgoingData: cats.effect.std.Queue[F, Frame.Data], // TODO split data rather than backpressuring frames totally
 
@@ -74,18 +77,20 @@ private[h2] class H2Connection[F[_]](
     case H2Connection.ConnectionType.Client => Duration.Inf
   }
 
-  /** Whether some stream leaves the peer nothing to send, so silence from it is
-    * a peer waiting on us rather than an idle connection.
-    */
-  private[this] def peerAwaitingResponse: F[Boolean] =
-    mapRef.get
-      .flatMap(_.values.toList.traverse(_.state.get.map(_.state)))
-      .map(_.exists {
-        case H2Stream.StreamState.Idle | H2Stream.StreamState.ReservedLocal |
-            H2Stream.StreamState.HalfClosedRemote =>
-          true
-        case _ => false
-      })
+  /** Whether the peer is waiting for local response handling or receive-window credit. */
+  private[this] def peerAwaitingUs: F[Boolean] =
+    (state.get, mapRef.get.flatMap(_.values.toList.traverse(_.state.get))).mapN {
+      (connection, streams) =>
+        streams.exists { stream =>
+          stream.state match {
+            case H2Stream.StreamState.Idle | H2Stream.StreamState.ReservedLocal |
+                H2Stream.StreamState.HalfClosedRemote => true
+            case H2Stream.StreamState.Open | H2Stream.StreamState.HalfClosedLocal =>
+              connection.advertisedReadWindow <= 0 || stream.advertisedReadWindow <= 0
+            case _ => false
+          }
+        }
+    }
 
   // An unauthenticated peer can open streams without limit.  The 4x
   // gives us slack to reap the closed streams in a graceful fashion,
@@ -143,6 +148,8 @@ private[h2] class H2Connection[F[_]](
     response <- Deferred[F, Either[Throwable, org.http4s.Response[fs2.Pure]]]
     trailers <- Deferred[F, Either[Throwable, org.http4s.Headers]]
     body <- Channel.unbounded[F, Either[Throwable, ByteVector]]
+    bodyDone <- Deferred[F, Either[Throwable, Unit]]
+    readBufferLock <- Semaphore[F](1)
     refState <- Ref.of[F, H2Stream.State[F]](
       H2Stream.State(
         H2Stream.StreamState.Idle,
@@ -155,6 +162,7 @@ private[h2] class H2Connection[F[_]](
         body,
         None,
         None,
+        advertisedReadWindow = localSettings.initialWindowSize.windowSize.toLong,
       )
     )
     stream = new H2Stream(
@@ -164,10 +172,13 @@ private[h2] class H2Connection[F[_]](
       connectionType,
       state.get.map(_.remoteSettings),
       refState,
+      bodyDone,
+      readBufferLock,
       hpack,
       outgoing,
       closedStreams.offer(id),
       goAway,
+      creditReadWindow,
       logger,
       control,
       Some(canceled),
@@ -209,6 +220,8 @@ private[h2] class H2Connection[F[_]](
     response <- Deferred[F, Either[Throwable, org.http4s.Response[fs2.Pure]]]
     trailers <- Deferred[F, Either[Throwable, org.http4s.Headers]]
     body <- Channel.unbounded[F, Either[Throwable, ByteVector]]
+    bodyDone <- Deferred[F, Either[Throwable, Unit]]
+    readBufferLock <- Semaphore[F](1)
     refState <- Ref.of[F, H2Stream.State[F]](
       H2Stream.State(
         H2Stream.StreamState.Idle,
@@ -221,6 +234,7 @@ private[h2] class H2Connection[F[_]](
         body,
         None,
         None,
+        advertisedReadWindow = localSettings.initialWindowSize.windowSize.toLong,
       )
     )
     stream = new H2Stream(
@@ -230,10 +244,13 @@ private[h2] class H2Connection[F[_]](
       connectionType,
       state.get.map(_.remoteSettings),
       refState,
+      bodyDone,
+      readBufferLock,
       hpack,
       outgoing,
       closedStreams.offer(id),
       goAway,
+      creditReadWindow,
       logger,
       control,
       Some(canceled),
@@ -247,6 +264,20 @@ private[h2] class H2Connection[F[_]](
       )
     )
   } yield stream
+
+  /** Records consumed or discarded bytes without waiting for the writer. */
+  def creditReadWindow(n: Int): F[Unit] =
+    pendingReadCredit.update(_ + n).whenA(n > 0)
+
+  /** Coalesce grants independently of socket reads and application body consumption. */
+  private def sendReadWindowUpdates: Stream[F, Nothing] =
+    pendingReadCredit.discrete.filter(_ > 0).foreach { pending =>
+      (pendingReadCredit.update(_ - pending) >>
+        state.update(s => s.copy(readWindow = s.readWindow + pending)) >>
+        controlQueue.offer(H2Write.one(H2Frame.WindowUpdate(0, pending))))
+        .whenA(pending >= initialConnectionWindowSize / 2) >>
+        mapRef.get.flatMap(_.values.toList.traverse_(_.sendReadWindowUpdate))
+    }
 
   def goAway(error: H2Error): F[Unit] =
     state.get.map(s => s.draining.getOrElse(s.remoteHighestStream)).flatMap { i =>
@@ -315,27 +346,12 @@ private[h2] class H2Connection[F[_]](
   }
 
   private def receiveConnectionData(dataSize: Int): F[Unit] =
-    state
-      .modify { s =>
-        val newSize = s.readWindow - dataSize
-        if (newSize < 0) (s, Left(H2Error.FlowControlError))
-        else {
-          val needsWindowUpdate = newSize <= (initialConnectionWindowSize / 2)
-          val next =
-            if (needsWindowUpdate) initialConnectionWindowSize
-            else newSize
-          val update =
-            if (needsWindowUpdate)
-              Some(H2Frame.WindowUpdate(0, initialConnectionWindowSize - newSize))
-            else None
-          (s.copy(readWindow = next), Right(update))
-        }
-      }
-      .flatMap {
-        case Left(error) => goAway(error)
-        case Right(Some(update)) => controlQueue.offer(H2Write.one(update))
-        case Right(None) => Applicative[F].unit
-      }
+    state.modify { s =>
+      val remaining = s.readWindow - dataSize
+      if (remaining < 0) (s, false)
+      else
+        (s.copy(readWindow = remaining, advertisedReadWindow = s.advertisedReadWindow - dataSize), true)
+    }.flatMap(valid => goAway(H2Error.FlowControlError).unlessA(valid))
 
   // Retain reset notification only while DATA is queued or being written, independently
   // of request-handler cleanup. The bounded outgoing queue bounds the retained backlog.
@@ -454,6 +470,18 @@ private[h2] class H2Connection[F[_]](
       } >> state.update(_.copy(closed = true)) >>
         H2Connection.KillWithoutMessage().raiseError
 
+    // Reserved grants accept a fast peer reply; idle detection tracks only transmitted credit.
+    def recordReadCredit(frames: Chunk[H2Frame]): F[Unit] =
+      frames.traverse_ {
+        case H2Frame.WindowUpdate(0, size) =>
+          state.update(s => s.copy(advertisedReadWindow = s.advertisedReadWindow + size))
+        case H2Frame.WindowUpdate(id, size) =>
+          mapRef.get.flatMap(_.get(id).traverse_(
+            _.state.update(s => s.copy(advertisedReadWindow = s.advertisedReadWindow + size))
+          ))
+        case _ => F.unit
+      }
+
     def writeFrames(frames: Chunk[H2Frame], bytes: Int): F[Unit] = {
       val bv = frames.foldLeft(ByteVector.empty)((acc, frame) => acc ++ H2Frame.toByteVector(frame))
       // Reserve before writing: WINDOW_UPDATE can arrive before socket.write returns.
@@ -467,6 +495,7 @@ private[h2] class H2Connection[F[_]](
         case _ => F.unit
       } >> state.update(s => s.copy(writeWindow = s.writeWindow - bytes)) >>
         withStallTimeout(socket.write(Chunk.byteVector(bv))) >>
+        recordReadCredit(frames) >>
         state.update(_.copy(stallStart = None)) >>
         frames.traverse_(frame => logger.debug(s"$addrStr Write - $frame"))
     }
@@ -597,6 +626,7 @@ private[h2] class H2Connection[F[_]](
       })
       .flatMap(Stream.emits)
       .foreach(_.frames.flatMap(writeChunk))
+      .concurrently(sendReadWindowUpdates)
       .handleErrorWith(ex =>
         Stream.exec(
           logger.debug(ex)("writeLoop terminated") >>
@@ -611,7 +641,12 @@ private[h2] class H2Connection[F[_]](
       val read = socket.read(32768)
       readIdleTimeout match {
         case timeout: FiniteDuration =>
-          F.race(read, F.sleep(timeout).untilM_(peerAwaitingResponse.map(!_))).flatMap {
+          // Allow a full interval after local backpressure is released.
+          def awaitIdle: F[Unit] =
+            F.untilM_(F.whileM_(peerAwaitingUs)(F.sleep(timeout)) >> F.sleep(timeout))(
+              peerAwaitingUs.map(!_)
+            )
+          F.race(read, awaitIdle).flatMap {
             case Left(chunk) => F.pure(chunk)
             case Right(_) =>
               logger.debug(s"$addrStr readLoop idle timeout exceeded ($timeout)") >>
@@ -774,7 +809,7 @@ private[h2] class H2Connection[F[_]](
       // Headers if not closed MUST
       case (
             c @ H2Frame.Continuation(id, true, _),
-            H2Connection.State(_, _, _, _, _, _, _, Some(headers), None, _, _, _, _, _),
+            H2Connection.State(_, _, _, _, _, _, _, Some(headers), None, _, _, _, _, _, _),
           ) =>
         if (headers.first.identifier == id) {
           if (
@@ -793,7 +828,7 @@ private[h2] class H2Connection[F[_]](
         }
       case (
             c @ H2Frame.Continuation(id, true, _),
-            H2Connection.State(_, _, _, _, _, _, _, None, Some(pushPromise), _, _, _, _, _),
+            H2Connection.State(_, _, _, _, _, _, _, None, Some(pushPromise), _, _, _, _, _, _),
           ) =>
         if (pushPromise.first.identifier == id) {
           if (
@@ -812,7 +847,7 @@ private[h2] class H2Connection[F[_]](
         }
       case (
             c @ H2Frame.Continuation(id, false, _),
-            H2Connection.State(_, _, _, _, _, _, _, None, Some(pushPromise), _, _, _, _, _),
+            H2Connection.State(_, _, _, _, _, _, _, None, Some(pushPromise), _, _, _, _, _, _),
           ) =>
         if (pushPromise.first.identifier != id) {
           logger.warn("Invalid Continuation - Protocol Error - Issuing GoAway") >>
@@ -828,7 +863,7 @@ private[h2] class H2Connection[F[_]](
 
       case (
             c @ H2Frame.Continuation(id, false, _),
-            H2Connection.State(_, _, _, _, _, _, _, Some(headers), None, _, _, _, _, _),
+            H2Connection.State(_, _, _, _, _, _, _, Some(headers), None, _, _, _, _, _, _),
           ) =>
         if (headers.first.identifier != id) {
           logger.warn("Invalid Continuation - Protocol Error - Issuing GoAway") >>
@@ -841,13 +876,13 @@ private[h2] class H2Connection[F[_]](
         } else {
           state.update(s => s.copy(headersInProgress = headers.addContinuation(c).some))
         }
-      case (f, H2Connection.State(_, _, _, _, _, _, _, Some(_), None, _, _, _, _, _)) =>
+      case (f, H2Connection.State(_, _, _, _, _, _, _, Some(_), None, _, _, _, _, _, _)) =>
         // Only Continuation Frames Are Valid While there is a value
         logger.warn(
           s"Continuation for headers in process, retrieved unexpected frame $f -  Protocol Error - Issuing GoAway"
         ) >>
           goAway(H2Error.ProtocolError)
-      case (f, H2Connection.State(_, _, _, _, _, _, _, None, Some(_), _, _, _, _, _)) =>
+      case (f, H2Connection.State(_, _, _, _, _, _, _, None, Some(_), _, _, _, _, _, _)) =>
         // Only Continuation Frames Are Valid While there is a value
         logger.warn(
           s"Continuation for push promise in process, retrieved unexpected frame $f -  Protocol Error - Issuing GoAway"
@@ -993,7 +1028,7 @@ private[h2] class H2Connection[F[_]](
         val size = d.flowControlledSize
         mapRef.get.map(_.get(i)).flatMap {
           case Some(stream) => receiveConnectionData(size) >> stream.receiveData(d)
-          case None if isClosedStreamId(i, s) => receiveConnectionData(size)
+          case None if isClosedStreamId(i, s) => receiveConnectionData(size) >> creditReadWindow(size)
           case None =>
             logger.warn(
               s"Received Data Frame for idle stream $i - Protocol Error - Issuing GoAway"
@@ -1098,6 +1133,7 @@ private[h2] object H2Connection {
       writeBarrier: Option[Deferred[F, Unit]] = None,
       goAwayWritten: Option[Deferred[F, Unit]] = None,
       pendingData: Map[Int, PendingData[F]] = Map.empty[Int, PendingData[F]],
+      advertisedReadWindow: Long = 65535L,
   )
 
   final class ContinuationProgress[F[_], A](
@@ -1161,6 +1197,7 @@ private[h2] object H2Connection {
         pushPromiseInProgress = None,
         stallStart = None,
         pendingData = Map.empty,
+        advertisedReadWindow = readWindow.windowSize.toLong,
       )
       F.ref(state)
     }

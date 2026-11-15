@@ -13,10 +13,10 @@ ThisBuild / version := {
   val sha = git.gitHeadCommit.value.getOrElse(sys.error("Fork builds require a Git checkout"))
   val dirty =
     if (git.gitUncommittedChanges.value) s"-${java.time.Instant.now().getEpochSecond}" else ""
-  s"${tlBaseVersion.value}.37-momo-${sha.take(12)}$dirty-SNAPSHOT"
+  s"${tlBaseVersion.value}.38-momo-${sha.take(12)}$dirty-SNAPSHOT"
 }
 ThisBuild / isSnapshot := true
-ThisBuild / tlMimaPreviousVersions += "0.23.37"
+ThisBuild / tlMimaPreviousVersions += "0.23.38"
 ThisBuild / developers += tlGitHubDev("rossabaker", "Ross A. Baker")
 
 ThisBuild / tlCiReleaseBranches := Seq("series/0.23")
@@ -406,6 +406,18 @@ lazy val client = libraryCrossProject("client")
           ProblemFilters.exclude[DirectMissingMethodProblem](
             "org.http4s.WaitQueueTimeoutException.getStackTraceElement"
           ),
+          ProblemFilters.exclude[DirectMissingMethodProblem](
+            "org.http4s.client.middleware.CookieJar.cookieAppliesToRequest"
+          ),
+          ProblemFilters.exclude[DirectMissingMethodProblem](
+            "org.http4s.client.middleware.CookieJar.cookiesForRequest"
+          ),
+          ProblemFilters.exclude[DirectMissingMethodProblem](
+            "org.http4s.client.middleware.CookieJar.extractFromResponseCookie"
+          ),
+          ProblemFilters.exclude[DirectMissingMethodProblem](
+            "org.http4s.client.middleware.CookieJar.extractFromResponseCookies"
+          ),
         )
       else Seq.empty
     },
@@ -598,6 +610,18 @@ lazy val emberCore = libraryCrossProject("ember-core", CrossType.Full)
       ),
       ProblemFilters.exclude[DirectMissingMethodProblem](
         "org.http4s.ember.core.h2.H2Connection#State.apply"
+      ),
+      ProblemFilters.exclude[IncompatibleResultTypeProblem](
+        "org.http4s.ember.core.h2.H2Connection#ContinuationProgress.addContinuation"
+      ),
+      ProblemFilters.exclude[DirectMissingMethodProblem](
+        "org.http4s.ember.core.h2.H2Connection#.this"
+      ),
+      ProblemFilters.exclude[DirectMissingMethodProblem](
+        "org.http4s.ember.core.h2.H2Connection#ContinuationProgress.start"
+      ),
+      ProblemFilters.exclude[DirectMissingMethodProblem](
+        "org.http4s.ember.core.h2.H2Connection#ContinuationProgress.this"
       ),
     ) ++ {
       if (tlIsScala3.value)

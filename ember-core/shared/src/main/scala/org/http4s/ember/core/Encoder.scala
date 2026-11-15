@@ -41,12 +41,16 @@ private[ember] object Encoder {
     respToBytes(resp, writeBufferSize, isHead = false)
 
   def respToBytes[F[_]: Applicative](
+      request: Option[Request[F]],
+      resp: Response[F],
+  ): Stream[F, Byte] = respToBytes(resp, 32 * 1024, request.exists(_.method == Method.HEAD))
+
+  def respToBytes[F[_]: Applicative](
       resp: Response[F],
       writeBufferSize: Int,
       isHead: Boolean,
   ): Stream[F, Byte] = {
     var chunked = resp.isChunked
-    // resp.status.isEntityAllowed TODO
     val initSection = {
       var appliedContentLength = false
       val stringBuilder = new StringBuilder()
@@ -72,11 +76,14 @@ private[ember] object Encoder {
       def isEmptyBody = resp.body eq EmptyBody
       // HEAD metadata describes the corresponding GET representation. Its empty
       // wire body does not imply a representation length of zero (RFC 9110, 8.6).
-      def isEntityAllowed = !isHead && resp.status.isEntityAllowed
-      if (!appliedContentLength && isEmptyBody && isEntityAllowed) {
+      // RFC 9112 section 6.3 exempts 1xx, 204 and 304 from message framing, but not 205.
+      def skipFramingHeader =
+        isHead || resp.status.responseClass == Status.Informational ||
+          resp.status == Status.NoContent || resp.status == Status.NotModified
+      if (!appliedContentLength && isEmptyBody && !skipFramingHeader) {
         stringBuilder.append(zeroContentLengthRaw).append(CRLF)
         chunked = false
-      } else if (!chunked && !appliedContentLength && isEntityAllowed) {
+      } else if (!chunked && !appliedContentLength && !skipFramingHeader) {
         stringBuilder.append(chunkedTransferEncodingHeaderRaw).append(CRLF)
         chunked = true
       }

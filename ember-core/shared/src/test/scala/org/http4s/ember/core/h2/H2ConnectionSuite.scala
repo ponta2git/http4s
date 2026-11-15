@@ -26,6 +26,7 @@ import com.comcast.ip4s._
 import fs2.Chunk
 import fs2.Pipe
 import fs2.Stream
+import fs2.concurrent.SignallingRef
 import fs2.io.net.Socket
 import fs2.io.net.SocketOption
 import org.http4s.Http4sSuite
@@ -93,6 +94,7 @@ class H2ConnectionSuite extends Http4sSuite {
         H2Frame.Settings.ConnectionSettings.default.initialWindowSize,
         H2Frame.Settings.ConnectionSettings.default.initialWindowSize,
       )
+      pendingReadCredit <- SignallingRef[IO, Int](0)
       outgoing <- outgoingOverride.fold(Queue.unbounded[IO, H2Write[IO]])(IO.pure)
       created <- Queue.unbounded[IO, Int]
       closed <- Queue.unbounded[IO, Int]
@@ -112,6 +114,7 @@ class H2ConnectionSuite extends Http4sSuite {
       localSettings,
       mapRef,
       stateRef,
+      pendingReadCredit,
       outgoing,
       created,
       closed,
@@ -174,6 +177,116 @@ class H2ConnectionSuite extends Http4sSuite {
     frames.foldLeft(ByteVector.empty) { case (acc, frame) =>
       acc ++ H2Frame.toByteVector(frame)
     }
+
+  test("unread DATA does not block a subsequent connection WINDOW_UPDATE") {
+    val data = H2Frame.toByteVector(H2Frame.Data(1, ByteVector(1.toByte), None, endStream = false))
+    val input = ByteVector.concat(List.fill(200)(data)) ++
+      H2Frame.toByteVector(H2Frame.WindowUpdate(0, 1))
+    for {
+      remaining <- Ref[IO].of(Option(Chunk.byteVector(input)))
+      parsed <- Deferred[IO, Unit]
+      socket <- testSocket(ByteVector.empty, _ => IO.unit, Some(
+        remaining.getAndSet(None).flatMap {
+          case Some(bytes) => IO.pure(Some(bytes))
+          case None => parsed.complete(()) >> IO.never
+        }
+      ))
+      h2 <- mkConnection(H2Frame.Settings.ConnectionSettings.default, input, socketOverride = Some(socket))
+      stream <- h2.initiateRemoteStreamById(1)
+      _ <- stream.state.update(_.copy(state = H2Stream.StreamState.Open))
+      _ <- stream.state.get.flatMap(_.request.complete(Right(org.http4s.Request[fs2.Pure]())))
+      _ <- h2.state.update(_.copy(writeWindow = 0))
+      _ <- h2.readLoop.background.use { _ =>
+        for {
+          _ <- parsed.get.timeout(2.seconds)
+          connectionState <- h2.state.get
+          streamState <- stream.state.get
+        } yield {
+          assertEquals(connectionState.writeWindow, 1)
+          assertEquals(streamState.unreadBytes, 200)
+        }
+      }
+    } yield ()
+  }
+
+  test("data exceeding the connection window is a flow control error") {
+    val window = H2Frame.Settings.ConnectionSettings.default.initialWindowSize.windowSize
+    val settings = H2Frame.Settings.ConnectionSettings.default
+      .copy(maxFrameSize = H2Frame.Settings.SettingsMaxFrameSize(window))
+    val input =
+      H2Frame.toByteVector(H2Frame.Data(1, ByteVector.fill(window.toLong)(0), None, false)) ++
+        H2Frame.toByteVector(H2Frame.Data(1, ByteVector.fill(1)(0), None, false))
+    for {
+      h2 <- mkConnection(settings, input)
+      stream <- h2.initiateRemoteStreamById(1)
+      _ <- stream.state.update(_.copy(state = H2Stream.StreamState.Open))
+      _ <- stream.state.get.flatMap(_.request.complete(Right(org.http4s.Request[fs2.Pure]())))
+      _ <- h2.readLoop
+      frames <- drainOutgoing(h2)
+    } yield assertEquals(
+      frames.collectFirst { case g: H2Frame.GoAway => g.errorCode.toInt },
+      Some(H2Error.FlowControlError.value),
+      clue(frames),
+    )
+  }
+
+  test("window update for an answered stream is ignored") {
+    val w = H2Frame.WindowUpdate(1, 10)
+    for {
+      h2 <- mkConnection(H2Frame.Settings.ConnectionSettings.default, H2Frame.toByteVector(w))
+      _ <- h2.initiateRemoteStreamById(1)
+      _ <- h2.mapRef.set(Map.empty)
+      _ <- h2.readLoop
+      frames <- drainOutgoing(h2)
+    } yield assert(!frames.exists(_.isInstanceOf[H2Frame.GoAway]), clue(frames))
+  }
+
+  test("HEADERS for stream 0 terminates the connection") {
+    for {
+      hpack <- Hpack.create[IO](4096)
+      request <- hpack.encodeHeaders(
+        NonEmptyList.of(
+          (":method", "GET", false),
+          (":scheme", "http", false),
+          (":path", "/", false),
+          (":authority", "localhost", false),
+          ("x-checksum", "abc", false),
+        )
+      )
+      input = H2Frame.toByteVector(H2Frame.Headers(0, None, true, true, request, None))
+      h2 <- mkConnection(H2Frame.Settings.ConnectionSettings.default, input)
+      _ <- h2.readLoop
+      frames <- drainOutgoing(h2)
+    } yield assertEquals(
+      frames.collectFirst { case g: H2Frame.GoAway => g.errorCode.toInt },
+      Some(H2Error.ProtocolError.value),
+      clue(frames),
+    )
+  }
+
+  test("rst for a stream that has already been answered is ignored") {
+    val rst = H2Frame.RstStream(1, H2Error.Cancel.value)
+    for {
+      h2 <- mkConnection(H2Frame.Settings.ConnectionSettings.default, H2Frame.toByteVector(rst))
+      _ <- h2.initiateRemoteStreamById(1)
+      _ <- h2.mapRef.set(Map.empty)
+      _ <- h2.readLoop
+      frames <- drainOutgoing(h2)
+    } yield assert(!frames.exists(_.isInstanceOf[H2Frame.GoAway]), clue(frames))
+  }
+
+  test("rst for an idle stream is a protocol error") {
+    val rst = H2Frame.RstStream(3, H2Error.Cancel.value)
+    for {
+      h2 <- mkConnection(H2Frame.Settings.ConnectionSettings.default, H2Frame.toByteVector(rst))
+      _ <- h2.readLoop
+      frames <- drainOutgoing(h2)
+    } yield assertEquals(
+      frames.collectFirst { case g: H2Frame.GoAway => g.errorCode.toInt },
+      Some(H2Error.ProtocolError.value),
+      clue(frames),
+    )
+  }
 
   test("continunation frames within maxHeaderListSize accumulate without GoAway") {
     val headers =
@@ -334,12 +447,12 @@ class H2ConnectionSuite extends Http4sSuite {
       _ <- h2.mapRef.update(_ - 1)
       _ <- h2.readLoop
       frames <- drainOutgoing(h2)
-      connectionUpdate = frames.collectFirst { case w @ H2Frame.WindowUpdate(0, _) =>
-        w
-      }
+      pendingCredit <- h2.pendingReadCredit.get
+      remainingWindow <- h2.state.get.map(_.readWindow)
     } yield {
       assert(!frames.exists(_.isInstanceOf[H2Frame.GoAway]), clue(frames))
-      assertEquals(connectionUpdate.map(_.windowSizeIncrement), Some(32769), clue(frames))
+      assertEquals(pendingCredit, 32769)
+      assertEquals(remainingWindow, 65535 - 32769)
       assert(frames.contains(H2Frame.Ping.ack), clue(frames))
     }
   }

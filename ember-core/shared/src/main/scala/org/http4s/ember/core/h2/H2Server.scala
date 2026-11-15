@@ -22,6 +22,7 @@ import cats.effect.std.Semaphore
 import cats.effect.syntax.all._
 import cats.syntax.all._
 import fs2._
+import fs2.concurrent.SignallingRef
 import fs2.io.IOException
 import fs2.io.net._
 import org.http4s._
@@ -166,6 +167,7 @@ private[ember] object H2Server {
         defaultSettings.initialWindowSize,
         defaultSettings.initialWindowSize,
       )
+      pendingReadCredit <- SignallingRef[F, Int](0)
       queue <- cats.effect.std.Queue.bounded[F, H2Write[F]](128)
       control <- cats.effect.std.Queue.bounded[F, H2Write[F]](128)
       hpack <- Hpack.create[F](
@@ -185,6 +187,7 @@ private[ember] object H2Server {
       localSettings,
       ref,
       stateRef,
+      pendingReadCredit,
       queue,
       created,
       closed,
@@ -228,7 +231,7 @@ private[ember] object H2Server {
                 }
               }
             })
-          }(_.rstStream(H2Error.Cancel))
+          }(_.finish(H2Error.Cancel))
 
         def respond(req: Request[Pure], stream: H2Stream[F]): F[Unit] =
           F.race(
@@ -291,15 +294,9 @@ private[ember] object H2Server {
                       ))
                         .unlessA(noContent)
                 }
-                _ <- stream.state.get.flatMap { streamState =>
-                  // The response no longer owns a request body consumer. RFC 9113, section 8.1
-                  // permits NO_ERROR after the complete response when the request is unfinished.
-                  stream
-                    .rstStream(H2Error.NoError)
-                    .whenA(streamState.state == H2Stream.StreamState.HalfClosedLocal) >>
-                    // Final DATA may already have closed the stream while blocked on this buffer.
-                    streamState.readBuffer.close.void
-                }
+                // Return unread body credit after completing an early response. RFC 9113,
+                // section 8.1 permits NO_ERROR when the request is still unfinished.
+                _ <- stream.finish(H2Error.NoError)
               } yield ()
 
             },
@@ -341,8 +338,8 @@ private[ember] object H2Server {
 
     for {
       h2 <- Resource.eval(initH2Connection)
+      _ <- Resource.eval(h2.outgoing.offer(H2Write.one(settingsFrame)))
       _ <- h2.writeLoop.compile.drain.background
-      _ <- Resource.eval(socket.write(Chunk.byteVector(H2Frame.toByteVector(settingsFrame))))
       _ <- h2.readLoop.background
       maxStreams <- Resource.eval(
         Semaphore[F](localSettings.maxConcurrentStreams.maxConcurrency.toLong)

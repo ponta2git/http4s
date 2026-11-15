@@ -19,6 +19,7 @@ package org.http4s.ember.core.h2
 import cats._
 import cats.data._
 import cats.effect._
+import cats.effect.std.Semaphore
 import cats.effect.syntax.all._
 import cats.syntax.all._
 import fs2._
@@ -45,10 +46,13 @@ private[h2] class H2Stream[F[_]: Temporal](
     connectionType: H2Connection.ConnectionType,
     val remoteSettings: F[H2Frame.Settings.ConnectionSettings],
     val state: Ref[F, H2Stream.State[F]],
+    private[this] val bodyDone: Deferred[F, Either[Throwable, Unit]],
+    private[this] val readBufferLock: Semaphore[F],
     val hpack: Hpack[F],
     val enqueue: cats.effect.std.Queue[F, H2Write[F]],
     val onClosed: F[Unit],
     val goAway: H2Error => F[Unit],
+    val creditConnection: Int => F[Unit],
     private[this] val logger: Logger[F],
     control: Option[cats.effect.std.Queue[F, H2Write[F]]] = None,
     canceled: Option[Deferred[F, Unit]] = None,
@@ -492,7 +496,7 @@ private[h2] class H2Stream[F[_]: Temporal](
         else s.request.tryGet.map(_.isDefined)
       ready.flatMap { initialized =>
         if (!initialized && (s.state == StreamState.Open || s.state == StreamState.HalfClosedLocal))
-          rstStream(H2Error.ProtocolError)
+          creditConnection(data.flowControlledSize) >> rstStream(H2Error.ProtocolError)
         else receiveDataContent(data)
       }
     }
@@ -521,6 +525,8 @@ private[h2] class H2Stream[F[_]: Temporal](
                 current.copy(
                   state = next,
                   readWindow = newSize,
+                  advertisedReadWindow = current.advertisedReadWindow - data.flowControlledSize,
+                  unreadBytes = current.unreadBytes + data.data.size.toInt,
                   contentLengthCheck = current.contentLengthCheck.map { case (max, read) =>
                     (max, read + data.data.size)
                   },
@@ -530,22 +536,25 @@ private[h2] class H2Stream[F[_]: Temporal](
             }
           case StreamState.HalfClosedRemote =>
             (current, DataReceiveResult.StreamError(H2Error.StreamClosed))
+          case StreamState.Closed if current.remoteReset =>
+            (current, DataReceiveResult.ConnectionError())
           case StreamState.Closed => (current, DataReceiveResult.Discard())
           case _ => (current, DataReceiveResult.ConnectionError())
         }
       }
       .flatMap {
         case DataReceiveResult.Accepted(previous, isClosed) =>
+          creditConnection(data.flowControlledSize - data.data.size.toInt).whenA(data.pad.isDefined) >>
           (if (data.data.isEmpty) true.pure[F]
            else
              previous.readBuffer
-               .trySend(Right(data.data))
+               .trySend(Right(data.data.copy))
                .flatMap {
                  case Right(false) =>
                    // Closing a full Channel does not release a pending send without a consumer.
                    Temporal[F]
                      .race(
-                       previous.readBuffer.send(Right(data.data)),
+                       previous.readBuffer.send(Right(data.data.copy)),
                        previous.readBuffer.closed,
                      )
                      .map {
@@ -555,14 +564,15 @@ private[h2] class H2Stream[F[_]: Temporal](
                  case Right(queued) => queued.pure[F]
                  case Left(_) => false.pure[F]
                }).flatMap { queued =>
-            releaseReadCredit(data.flowControlledSize - data.data.size.toInt).whenA(queued)
+            discardUnread(data.data.size.toInt).unlessA(queued)
           } >>
             (previous.readBuffer.close *> previous.trailWith(List.empty).void)
               .whenA(data.endStream) >>
             onClosed.whenA(isClosed)
-        case DataReceiveResult.StreamError(error) => rstStream(error)
+        case DataReceiveResult.StreamError(error) =>
+          creditConnection(data.flowControlledSize) >> rstStream(error)
         case DataReceiveResult.ConnectionError() => goAway(H2Error.ProtocolError)
-        case DataReceiveResult.Discard() => Applicative[F].unit
+        case DataReceiveResult.Discard() => creditConnection(data.flowControlledSize)
       }
 
   def rstStream(error: H2Error): F[Unit] = {
@@ -582,7 +592,7 @@ private[h2] class H2Stream[F[_]: Temporal](
       .flatMap {
         case Some(s) =>
           discardPendingData.whenA(error != H2Error.NoError) >>
-            s.cancelWith(s"Sending RstStream, cancelling: $rst") >>
+            cancelBody(s, s"Sending RstStream, cancelling: $rst") >>
             onClosed >>
             Temporal[F].guarantee(
               outgoing
@@ -601,7 +611,7 @@ private[h2] class H2Stream[F[_]: Temporal](
   // Will eventually allow us to know we can retry if we are above the processed window declared
   def receiveGoAway(goAway: H2Frame.GoAway): F[Unit] =
     discardPendingData >> state.modify(s => (s.copy(state = StreamState.Closed), s)).flatMap { s =>
-      (s.cancelWith(s"Received GoAway, cancelling: $goAway") >> onClosed >> signalCancellation)
+      (cancelBody(s, s"Received GoAway, cancelling: $goAway") >> onClosed >> signalCancellation)
         .whenA(s.state != StreamState.Closed)
     }
 
@@ -610,13 +620,13 @@ private[h2] class H2Stream[F[_]: Temporal](
       .modify {
         case s if s.state == StreamState.Closed => (s, Right(None))
         case s if s.state == StreamState.Idle => (s, Left(()))
-        case s => (s.copy(state = StreamState.Closed), Right(Some(s)))
+        case s => (s.copy(state = StreamState.Closed, remoteReset = true), Right(Some(s)))
       }
       .flatMap {
         case Left(_) => goAway(H2Error.ProtocolError)
         case Right(Some(s)) =>
           discardPendingData >>
-            s.cancelWith(s"Received RstStream, cancelling: $rst") >> onClosed >> signalCancellation
+            cancelBody(s, s"Received RstStream, cancelling: $rst") >> onClosed >> signalCancellation
         case Right(None) => discardPendingData >> signalCancellation
       }
 
@@ -679,29 +689,88 @@ private[h2] class H2Stream[F[_]: Temporal](
   def getRequest: F[org.http4s.Request[fs2.Pure]] = state.get.flatMap(_.request.get.rethrow)
   def getResponse: F[org.http4s.Response[fs2.Pure]] = state.get.flatMap(_.response.get.rethrow)
 
-  // Only consumed bytes replenish stream credit. The connection reader never waits on an
-  // application body: the advertised window bounds the unbounded channel's retained bytes.
-  private def releaseReadCredit(bytes: Int): F[Unit] =
+  /** Transfers up to `n` bytes from body accounting to connection credit without
+    * allowing cancellation between the two updates. Crediting never waits for socket I/O.
+    */
+  private def discardUnread(n: Int): F[Unit] =
+    state.flatModify { s =>
+      val credited = math.min(n, s.unreadBytes)
+      (
+        s.copy(unreadBytes = s.unreadBytes - credited),
+        creditConnection(credited).whenA(credited > 0),
+      )
+    }
+
+  private def discardUnread: F[Unit] = discardUnread(Int.MaxValue)
+
+  /** Only the connection's credit sender waits on the outgoing queue. An abandoned
+    * grant needs no rollback: either this stream or the entire sender is terminating.
+    */
+  private[h2] def sendReadWindowUpdate: F[Unit] =
     state
       .modify { s =>
-        val consumed = s.consumedSinceUpdate + bytes
-        if (
-          !s.isClosed && consumed > 0 && consumed >= localSettings.initialWindowSize.windowSize / 2
-        ) {
-          (s.copy(readWindow = s.readWindow + consumed, consumedSinceUpdate = 0), Some(consumed))
-        } else (s.copy(consumedSinceUpdate = consumed), None)
+        val pending = localSettings.initialWindowSize.windowSize - s.readWindow - s.unreadBytes
+        val grant = s.state match {
+          case StreamState.Open | StreamState.HalfClosedLocal if pending >= localSettings.initialWindowSize.windowSize / 2 =>
+            pending
+          case _ => 0
+        }
+        (s.copy(readWindow = s.readWindow + grant), (grant, s.trailers))
       }
-      .flatMap(
-        _.traverse_(increment =>
-          control.getOrElse(enqueue).offer(H2Write.one(H2Frame.WindowUpdate(id, increment)))
-        )
-      )
+      .flatMap { case (grant, trailers) =>
+        Temporal[F]
+          .race(control.getOrElse(enqueue).offer(H2Write.one(H2Frame.WindowUpdate(id, grant))), trailers.get)
+          .void
+          .whenA(grant > 0)
+      }
 
-  def readBody: Stream[F, Byte] = Stream.force(state.get.map(_.readBuffer.stream)).flatMap {
-    case Right(bv) =>
-      Stream.chunk(Chunk.byteVector(bv)) ++ Stream.exec(releaseReadCredit(bv.size.toInt))
-    case Left(ex) => Stream.raiseError(ex)
-  }
+  /** The channel permits only one consumer. An active reader performs this
+    * cleanup in its finalizer, so resetting a stream never waits for that reader.
+    * Refund the remaining charge only after both the reader and buffer are gone.
+    */
+  private def discardBody(s: H2Stream.State[F]): F[Unit] =
+    Temporal[F].uncancelable { _ =>
+      s.readBuffer.close >> readBufferLock.tryPermit.use { acquired =>
+        (s.readBuffer.stream.compile.drain >> discardUnread).whenA(acquired)
+      }
+    }
+
+  private def cancelBody(s: H2Stream.State[F], message: String): F[Unit] =
+    Temporal[F].uncancelable { _ =>
+      val ex: Either[Throwable, Nothing] = Left(new CancellationException(message))
+      s.writeBlock.complete(ex) *>
+        s.request.complete(ex) *>
+        s.response.complete(ex) *>
+        s.trailers.complete(ex).flatMap { discard =>
+          // The first cancellation owns cleanup; preserve successfully completed bodies.
+          bodyDone.complete(ex).whenA(discard) *>
+            s.readBuffer.close *>
+            discardBody(s).whenA(discard)
+        }
+    }
+
+  /** Finishes local processing, discards the body, and resets the stream unless
+    * the peer already closed it.
+    */
+  def finish(error: H2Error): F[Unit] =
+    Temporal[F].uncancelable { _ =>
+      state.get.flatMap(s => bodyDone.complete(Either.unit) >> discardBody(s))
+    } >> rstStream(error)
+
+  def readBody: Stream[F, Byte] = Stream.force(state.get.map { s =>
+    Stream
+      .resource(readBufferLock.permit)
+      .flatMap { _ =>
+        s.readBuffer.stream.evalMap {
+          case Right(bv) => discardUnread(bv.size.toInt).as(Chunk.byteVector(bv))
+          case Left(ex) => ex.raiseError[F, Chunk[Byte]]
+        }.unchunks
+      }
+      .scope
+      .onFinalize(bodyDone.tryGet.flatMap(done => discardBody(s).whenA(done.isDefined)))
+      .interruptWhen(bodyDone) ++
+      Stream.exec(s.trailers.get.rethrow.void)
+  })
 
 }
 
@@ -741,6 +810,9 @@ private[h2] object H2Stream {
       pushSuppressed: Boolean = false,
       // Reserved by the producer but not yet transmitted; included in the actual wire window.
       pendingWriteBytes: Long = 0L,
+      unreadBytes: Int = 0,
+      advertisedReadWindow: Long = 65535L,
+      remoteReset: Boolean = false,
   ) {
     override def toString: String =
       s"H2Stream.State(state=$state, writeWindow=$writeWindow, readWindow=$readWindow, contentLengthCheck=$contentLengthCheck)"

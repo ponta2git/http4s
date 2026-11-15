@@ -1,12 +1,12 @@
 # momo-result HTTP/2 patch
 
 This public fork carries an application-maintained patch on top of http4s
-`v0.23.37`. It is published as source for reproducible local builds; this
+`v0.23.38`. It is published as source for reproducible local builds; this
 repository does not publish a binary artifact for the patch.
 
 ## Fixed source reference
 
-- Upstream base: `v0.23.37`
+- Upstream base: `v0.23.38`
 - Patch branch: `master`
 - Original patch commits: `7a01600fc0`, `3935c2a53b`, `02db430fe0`, `2e264bc298`
 
@@ -15,7 +15,7 @@ commit SHA, rather than the moving branch. The historical
 `momo-h2-rfc-v02336` tag remains the previous patch version.
 
 Fork versions include the upstream base and source commit:
-`0.23.37-momo-<commit-prefix>-SNAPSHOT`. Clean clones produce the same version
+`0.23.38-momo-<commit-prefix>-SNAPSHOT`. Clean clones produce the same version
 without mirroring upstream release tags or triggering their release workflows.
 Dirty checkouts include a timestamp and must not be used for pinned builds.
 
