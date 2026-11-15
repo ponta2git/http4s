@@ -166,7 +166,9 @@ private[client] object ClientHelpers {
           // bytes from the pre-emptive read in this connection, which probably has not completed yet, hence the timout
           connection.nextRead.get.flatMap(_.get).rethrow.timeout(idleTimeout),
         ).flatMapN { (head, firstRead) =>
-          Parser.Response.parser(maxResponseHeaderSize, discardBody = req.method == Method.HEAD)(
+          parseResponse(
+            maxResponseHeaderSize,
+            req.method,
             firstRead.foldLeft(head)(Util.concatBytes(_, _)),
             timeoutMaybe(connection.keySocket.socket.read(chunkSize), idleTimeout),
           )
@@ -198,6 +200,27 @@ private[client] object ClientHelpers {
     }
   }
 
+  private[internal] def parseResponse[F[_]: cats.effect.Concurrent](
+      maxHeaderSize: Int,
+      method: Method,
+      buffer: Array[Byte],
+      read: F[Option[fs2.Chunk[Byte]]],
+  ): F[(Response[F], F[Option[Array[Byte]]])] =
+    Parser.Response
+      .parser(maxHeaderSize, discardBody = method == Method.HEAD)(buffer, read)
+      .flatMap { case result @ (response, drain) =>
+        // Informational responses precede the final response (RFC 9110, 15.2).
+        // 101 transfers the connection to the upgraded protocol instead.
+        if (
+          response.status.responseClass == Status.Informational &&
+          response.status != Status.SwitchingProtocols
+        )
+          drain.flatMap(rest =>
+            parseResponse(maxHeaderSize, method, rest.getOrElse(Array.emptyByteArray), read)
+          )
+        else result.pure[F]
+      }
+
   private[internal] def preprocessRequest[F[_]: Monad: Clock](
       req: Request[F],
       userAgent: Option[`User-Agent`],
@@ -224,7 +247,9 @@ private[client] object ClientHelpers {
   )(implicit F: Temporal[F]): F[Unit] =
     F.unlessA(
       connectionFor(req.httpVersion, req.headers).hasClose ||
-        connectionFor(resp.httpVersion, resp.headers).hasClose
+        connectionFor(resp.httpVersion, resp.headers).hasClose ||
+        resp.status == Status.SwitchingProtocols ||
+        (req.method == Method.CONNECT && resp.status.isSuccess)
     )(
       drain.flatMap {
         case Some(bytes) =>

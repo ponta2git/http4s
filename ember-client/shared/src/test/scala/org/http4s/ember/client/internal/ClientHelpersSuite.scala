@@ -31,6 +31,57 @@ import org.typelevel.log4cats.noop.NoOpFactory
 import scala.concurrent.duration._
 
 class ClientHelpersSuite extends Http4sSuite {
+  List(Method.GET, Method.HEAD).foreach { method =>
+    List(false, true).foreach { fragmented =>
+      test(s"skip interim responses before the final $method response (fragmented=$fragmented)") {
+        val interim =
+          "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n"
+        val wire = interim + "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n" +
+          (if (method == Method.HEAD) "" else "ok")
+        val bytes = wire.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1)
+        val pieces =
+          if (fragmented) bytes.toList.map(b => fs2.Chunk.singleton(b))
+          else List(fs2.Chunk.array(bytes))
+        for {
+          pending <- Ref.of[IO, List[fs2.Chunk[Byte]]](pieces)
+          read = pending.modify {
+            case head :: tail => (tail, Some(head))
+            case Nil => (Nil, None)
+          }
+          result <- ClientHelpers.parseResponse(4096, method, Array.emptyByteArray, read)
+          (response, drain) = result
+          body <- response.bodyText.compile.string
+          rest <- drain
+        } yield {
+          assertEquals(response.status, Status.Ok)
+          assertEquals(body, if (method == Method.HEAD) "" else "ok")
+          assertEquals(rest.map(_.toList), Some(Nil))
+        }
+      }
+    }
+  }
+
+  test("101 completes the HTTP exchange without reading upgraded bytes") {
+    val wire =
+      "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nupgraded"
+    for {
+      result <- ClientHelpers.parseResponse[IO](
+        4096,
+        Method.GET,
+        wire.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1),
+        IO.raiseError(new AssertionError("read after upgrade")),
+      )
+      (response, drain) = result
+      rest <- drain
+    } yield {
+      assertEquals(response.status, Status.SwitchingProtocols)
+      assertEquals(
+        rest.map(b => new String(b, java.nio.charset.StandardCharsets.ISO_8859_1)),
+        Some("upgraded"),
+      )
+    }
+  }
+
   private[this] val logger = NoOpFactory[IO].getLogger
 
   private[this] val CloseHeader = Connection(NonEmptyList.of(ci"close"))
@@ -108,6 +159,28 @@ class ClientHelpersSuite extends Http4sSuite {
         }
       }
       .assertEquals(Some(name))
+  }
+
+  List((Method.GET, Status.SwitchingProtocols), (Method.CONNECT, Status.Ok)).foreach {
+    case (method, status) =>
+      test(s"do not return an upgraded $method/$status connection to the HTTP pool") {
+        for {
+          nextBytes <- Ref[IO].of(Array.emptyByteArray)
+          reuse <- Ref[IO].of(Reusable.DontReuse: Reusable)
+          _ <- ClientHelpers.postProcessResponse[IO](
+            Request[IO](method),
+            Response[IO](status),
+            IO.raiseError(new AssertionError("drained upgraded connection")),
+            nextBytes,
+            reuse,
+            IO.raiseError(new AssertionError("read upgraded connection")),
+            maxDrainBytes = 1024L,
+            drainTimeout = 5.seconds,
+            logger = logger,
+          )
+          result <- reuse.get
+        } yield assertEquals(result, Reusable.DontReuse)
+      }
   }
 
   test("Postprocess response should reuse") {
