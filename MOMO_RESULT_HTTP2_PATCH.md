@@ -7,12 +7,19 @@ repository does not publish a binary artifact for the patch.
 ## Fixed source reference
 
 - Upstream base: `v0.23.38`
-- Review branch: `codex/http2-connection-info`
+- Patch branch: `main`
 - Original patch commits: `7a01600fc0`, `3935c2a53b`, `02db430fe0`, `2e264bc298`
 
-The patch is not an official http4s release. Consumers should use the fixed
-commit SHA, rather than the moving branch. The historical
-`momo-h2-rfc-v02336` tag remains the previous patch version.
+The patch is not an official http4s release. The fork's `series/0.23` branch
+tracks upstream. Integrate upstream changes and fork fixes on `main`.
+Keep the history of `main` intact so earlier builds remain reproducible.
+The `momo-h2-rfc-v02336` tag preserves the previous patch version.
+
+For a momo-result upgrade, select a tested commit on `main` and put its full
+40-character SHA in momo-result's `.http4s-ref`. Run
+`scripts/ci/build-http4s-patch.sh` from the momo-result root and verify the API
+before merging the pin update. Advancing `main` alone leaves existing builds
+pinned to their selected commit.
 
 Fork versions include the upstream base and source commit:
 `0.23.38-momo-<commit-prefix>-SNAPSHOT`. Clean clones produce the same version
