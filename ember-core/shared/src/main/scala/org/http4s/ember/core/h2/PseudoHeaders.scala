@@ -168,12 +168,8 @@ private[h2] object PseudoHeaders {
       split <- splitFields(fields, Set(STATUS), request = false)
       (pseudo, regular) = split
       value <- pseudo.get(STATUS)
-      _ <- cats
-        .Alternative[Option]
-        .guard(value.length == 3 && value.forall(c => c >= '0' && c <= '9'))
-        .as(())
       status <- Status
-        .fromInt(value.toInt)
+        .fromString(value)
         .toOption
         .filter(s => s.code >= 100 && s.code < 600 && s.code != 101)
     } yield Response(status, HttpVersion.`HTTP/2`, toHeaders(regular))

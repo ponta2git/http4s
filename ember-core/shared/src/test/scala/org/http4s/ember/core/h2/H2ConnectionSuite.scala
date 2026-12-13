@@ -103,6 +103,7 @@ class H2ConnectionSuite extends Http4sSuite {
         H2Connection.abort(stateRef, mapRef),
       )
       lock <- Semaphore[IO](1)
+      registration <- Semaphore[IO](1)
       ack <- Deferred[IO, Either[Throwable, H2Frame.Settings.ConnectionSettings]]
       _ <- ack.complete(Right(H2Frame.Settings.ConnectionSettings.default)).whenA(handshakeComplete)
       logger <- NoOpFactory[IO].fromClass(classOf[H2ConnectionSuite])
@@ -120,6 +121,7 @@ class H2ConnectionSuite extends Http4sSuite {
       closed,
       hpack,
       lock.permit,
+      registration.permit,
       ack,
       ByteVector.empty,
       socket,
@@ -177,6 +179,40 @@ class H2ConnectionSuite extends Http4sSuite {
     frames.foldLeft(ByteVector.empty) { case (acc, frame) =>
       acc ++ H2Frame.toByteVector(frame)
     }
+
+  test("SETTINGS serializes with stream registration without waiting for queued HEADERS") {
+    TestControl.executeEmbed {
+      for {
+        h2 <- mkConnection(
+          H2Frame.Settings.ConnectionSettings.default,
+          frameBytes(
+            H2Frame.Settings(0, false, List(H2Frame.Settings.SettingsInitialWindowSize(0)))
+          ),
+          H2Connection.ConnectionType.Client,
+          handshakeComplete = false,
+        )
+        existing <- h2.initiateLocalStream
+        _ <- existing.state.update(_.copy(state = H2Stream.StreamState.Open))
+        _ <- h2.streamCreateAndHeaders.use { _ =>
+          h2.streamRegistration
+            .use { _ =>
+              for {
+                reader <- h2.readLoop.start
+                _ <- IO.sleep(1.second)
+                ack <- h2.settingsAck.tryGet
+                _ = assertEquals(ack, None)
+              } yield reader
+            }
+            .flatMap(_.joinWithNever)
+        }
+        ack <- h2.settingsAck.get.rethrow
+        window <- existing.state.get.map(_.writeWindow)
+      } yield {
+        assertEquals(ack.initialWindowSize.windowSize.toInt, 0)
+        assertEquals(window, 0)
+      }
+    }
+  }
 
   test("unread DATA does not block a subsequent connection WINDOW_UPDATE") {
     val data = H2Frame.toByteVector(H2Frame.Data(1, ByteVector(1.toByte), None, endStream = false))
@@ -1174,6 +1210,48 @@ class H2ConnectionSuite extends Http4sSuite {
       frames.collectFirst { case g: H2Frame.GoAway => g.errorCode.toInt },
       Some(H2Error.ProtocolError.value),
     )
+  }
+
+  test("a stalled GOAWAY write still closes the connection and streams") {
+    TestControl.executeEmbed {
+      for {
+        socket <- testSocket(ByteVector.empty, _ => IO.never)
+        h2 <- mkConnection(
+          H2Frame.Settings.ConnectionSettings.default,
+          ByteVector.empty,
+          socketOverride = Some(socket),
+          idleTimeout = 1.second,
+        )
+        stream <- h2.initiateRemoteStreamById(1)
+        _ <- h2.goAwayImmediately[Unit](H2Error.ProtocolError).attempt
+        streamState <- stream.state.get.map(_.state)
+        closed <- h2.state.get.map(_.closed)
+      } yield {
+        assertEquals(streamState, H2Stream.StreamState.Closed)
+        assert(closed)
+      }
+    }
+  }
+
+  test("a graceful GOAWAY allows the peer to finish an accepted response before EOF") {
+    for {
+      hpack <- Hpack.create[IO](1024)
+      block <- hpack.encodeHeaders(NonEmptyList.one((":status", "200", false)))
+      h2 <- mkConnection(
+        H2Frame.Settings.ConnectionSettings.default,
+        frameBytes(H2Error.NoError.toGoAway(1), H2Frame.Headers(1, None, true, true, block, None)),
+        H2Connection.ConnectionType.Client,
+      )
+      accepted <- h2.initiateLocalStream
+      _ <- accepted.state.update(_.copy(state = H2Stream.StreamState.HalfClosedLocal))
+      rejected <- h2.initiateLocalStream
+      _ <- h2.readLoop
+      response <- accepted.getResponse
+      canceled <- rejected.getResponse.attempt
+    } yield {
+      assertEquals(response.status, org.http4s.Status.Ok)
+      assert(canceled.isLeft)
+    }
   }
 
   test("GOAWAY prevents subsequent stream creation") {

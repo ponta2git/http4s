@@ -1,12 +1,12 @@
 # momo-result HTTP/2 patch
 
 This public fork carries an application-maintained patch on top of http4s
-`v0.23.38`. It is published as source for reproducible local builds; this
+`v0.23.39`. It is published as source for reproducible local builds; this
 repository does not publish a binary artifact for the patch.
 
 ## Fixed source reference
 
-- Upstream base: `v0.23.38`
+- Upstream base: `v0.23.39`
 - Patch branch: `main`
 - Original patch commits: `7a01600fc0`, `3935c2a53b`, `02db430fe0`, `2e264bc298`
 
@@ -22,7 +22,7 @@ before merging the pin update. Advancing `main` alone leaves existing builds
 pinned to their selected commit.
 
 Fork versions include the upstream base and source commit:
-`0.23.38-momo-<commit-prefix>-SNAPSHOT`. Clean clones produce the same version
+`0.23.39-momo-<commit-prefix>-SNAPSHOT`. Clean clones produce the same version
 without mirroring upstream release tags or triggering their release workflows.
 Dirty checkouts include a timestamp and must not be used for pinned builds.
 
@@ -54,14 +54,30 @@ completed response when it receives the subsequent `NO_ERROR` reset.
 git clone https://github.com/ponta2git/http4s.git
 cd http4s
 git checkout --detach <pinned-commit-sha>
-sbt '++3.3.8' ember-core/test server/test ember-server/test tests/test
-sbt '++3.3.8' core/mimaReportBinaryIssues server/mimaReportBinaryIssues \
-  ember-core/mimaReportBinaryIssues ember-server/mimaReportBinaryIssues
+sbt '++3.3.9' ember-core/test ember-server/test ember-client/test server/test client/test tests/test
+sbt '++3.3.9' core/mimaReportBinaryIssues server/mimaReportBinaryIssues \
+  client/mimaReportBinaryIssues ember-core/mimaReportBinaryIssues \
+  ember-server/mimaReportBinaryIssues ember-client/mimaReportBinaryIssues
 ```
 
 Build the required artifact locally from this checkout and use that artifact
 in the application. Keep the upstream LICENSE and NOTICE files with any
 distributed copy.
+
+## Upstream 0.23.39 integration
+
+The [v0.23.39 release](https://github.com/http4s/http4s/releases/tag/v0.23.39)
+updates Ember WebSocket decoding, HTTP/2 stream cleanup and client CookieJar
+construction. The fork uses the upstream WebSocket and CookieJar implementations.
+HTTP/2 cleanup runs within the connection's lifetime. Only the first close
+queues cleanup, including when returning unused flow-control credit fails.
+
+The fork retains its ordered HPACK writer, separate control queue, graceful
+server shutdown and request connection metadata. Stream registration and
+SETTINGS updates share a lock independent of header queue admission. MiMa
+excludes the two private `H2Connection.WriteWindow` class files introduced in
+0.23.39 because the fork reserves credit in `H2Connection.State` together with
+pending DATA.
 
 ## RFC review (2026-10-11)
 

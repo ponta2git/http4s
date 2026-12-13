@@ -97,6 +97,7 @@ class H2FrameSizeSuite extends Http4sSuite {
       closed <- Queue.unbounded[IO, Int]
       hpack <- Hpack.create[IO](localSettings.maxHeaderListSize.fold(Int.MaxValue)(_.listSize))
       lock <- Semaphore[IO](1)
+      registration <- Semaphore[IO](1)
       ack <- Deferred[IO, Either[Throwable, H2Frame.Settings.ConnectionSettings]]
       logger <- NoOpFactory[IO].fromClass(classOf[H2FrameSizeSuite])
     } yield (
@@ -114,6 +115,7 @@ class H2FrameSizeSuite extends Http4sSuite {
         closed,
         hpack,
         lock.permit,
+        registration.permit,
         ack,
         ByteVector.empty,
         socket,

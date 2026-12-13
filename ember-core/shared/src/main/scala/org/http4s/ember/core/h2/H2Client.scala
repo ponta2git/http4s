@@ -218,6 +218,7 @@ private[ember] class H2Client[F[_]](
         )
         settingsAck <- Deferred[F, Either[Throwable, H2Frame.Settings.ConnectionSettings]]
         streamCreationLock <- cats.effect.std.Semaphore[F](1)
+        registration <- cats.effect.std.Semaphore[F](1)
         // data <- Resource.eval(cats.effect.std.Queue.unbounded[F, Frame.Data])
         created <- cats.effect.std.Queue.unbounded[F, Int]
         closed <- cats.effect.std.Queue.unbounded[F, Int]
@@ -235,6 +236,7 @@ private[ember] class H2Client[F[_]](
         closed,
         hpack,
         streamCreationLock.permit,
+        registration.permit,
         settingsAck,
         acc,
         socket,
@@ -333,13 +335,14 @@ private[ember] class H2Client[F[_]](
         )
       )
       // Stream Order Must Be Correct, so we must grab the global lock
-      stream <- Resource.make(
-        connection.streamCreateAndHeaders.use(_ =>
-          connection.initiateLocalStream.flatMap(stream =>
-            stream
-              .sendHeaders(PseudoHeaders.requestToHeaders(req), endStream = false)
-              .as(stream)
-              .onError { case _ => connection.mapRef.update(_ - stream.id) }
+      stream <- Resource.makeFull[F, H2Stream[F]](poll =>
+        connection.streamCreateAndHeaders.surround(
+          connection.initiateLocalStream.flatTap(stream =>
+            poll(stream.sendHeaders(PseudoHeaders.requestToHeaders(req), endStream = false))
+              .guaranteeCase {
+                case Outcome.Succeeded(_) => F.unit
+                case _ => connection.mapRef.update(m => m - stream.id)
+              }
           )
         )
       )(stream => stream.finish(H2Error.Cancel) >> connection.mapRef.update(m => m - stream.id))

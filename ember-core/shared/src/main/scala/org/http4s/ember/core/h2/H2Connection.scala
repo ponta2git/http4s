@@ -54,6 +54,7 @@ private[h2] class H2Connection[F[_]](
     val closedStreams: cats.effect.std.Queue[F, Int],
     hpack: Hpack[F],
     val streamCreateAndHeaders: Resource[F, Unit],
+    val streamRegistration: Resource[F, Unit],
     val settingsAck: Deferred[F, Either[Throwable, H2Frame.Settings.ConnectionSettings]],
     acc: ByteVector, // Any Bytes Already Read
     socket: Socket[F],
@@ -107,7 +108,8 @@ private[h2] class H2Connection[F[_]](
     (localSettings.maxConcurrentStreams.maxConcurrency.toLong & 0xffffffffL) * 4L + 16L
 
   private def awaitStreamCapacity: F[Unit] = state.get.flatMap { s =>
-    if (s.closed || s.draining.isDefined) H2Connection.KillWithoutMessage().raiseError[F, Unit]
+    if (s.closed || s.draining.isDefined || s.peerDraining)
+      H2Connection.KillWithoutMessage().raiseError[F, Unit]
     else
       mapRef.get
         .flatMap(
@@ -128,9 +130,18 @@ private[h2] class H2Connection[F[_]](
         }
   }
 
-  def initiateLocalStream: F[H2Stream[F]] = for {
-    _ <- awaitStreamCapacity
-    _ <- state.get.flatMap(s => goAway(H2Error.NoError).whenA(s.highestStream >= Int.MaxValue - 1))
+  // SETTINGS must see the new stream or supply its initial window, never both.
+  // The header lock can be held while waiting for capacity or queue space, so
+  // the reader must only synchronize with the registration itself.
+  def initiateLocalStream: F[H2Stream[F]] =
+    awaitStreamCapacity >> streamRegistration.surround(registerLocalStream)
+
+  private def registerLocalStream: F[H2Stream[F]] = for {
+    _ <- state.get.flatMap { s =>
+      if (s.closed || s.draining.isDefined || s.peerDraining)
+        H2Connection.KillWithoutMessage().raiseError[F, Unit]
+      else goAway(H2Error.NoError).whenA(s.highestStream >= Int.MaxValue - 1)
+    }
     t <- state.modify { s =>
       val highestIsEven = s.highestStream % 2 == 0
       val newHighest = connectionType match {
@@ -293,6 +304,20 @@ private[h2] class H2Connection[F[_]](
     } >>
       H2Connection.KillWithoutMessage().raiseError
 
+  private def closeWithGoAway(frame: H2Frame.GoAway): F[Unit] =
+    streamRegistration
+      .surround(state.update(_.copy(closed = true)) >> mapRef.get)
+      .flatMap(_.values.toList.traverse_(_.receiveGoAway(frame)))
+
+  // The queue is stalled. Even if the direct write also times out, release all waiters.
+  def goAwayImmediately[A](error: H2Error): F[A] =
+    state.get.flatMap { s =>
+      val frame = error.toGoAway(s.draining.getOrElse(s.remoteHighestStream))
+      F.timeout(socket.write(Chunk.byteVector(H2Frame.toByteVector(frame))), idleTimeout)
+        .handleErrorWith(e => logger.warn(e)("Failed to send GOAWAY"))
+        .guarantee(closeWithGoAway(frame))
+    } >> H2Connection.KillWithoutMessage().raiseError[F, A]
+
   /** Stop accepting new streams while allowing accepted requests to finish. */
   def beginGracefulShutdown: F[Unit] =
     Deferred[F, Unit].flatMap { sent =>
@@ -343,7 +368,7 @@ private[h2] class H2Connection[F[_]](
       case (acc, continuation) => acc ++ continuation.headerBlockFragment
     }
     hpack
-      .decodeHeadersAndDiscard(block)
+      .discardHeaders(block)
       .onError {
         case e @ EmberException.MessageTooLong(_) =>
           logger.debug(e)("Headers too large") >> goAway(H2Error.EnhanceYourCalm)
@@ -473,18 +498,6 @@ private[h2] class H2Connection[F[_]](
             )
         }
 
-    // Terminate the connection during a write stall. In this case, the `outgoing` queue isn't
-    // progressing and will stay stuck waiting to send the go away message, so push it out directly.
-    def goAwayImmediately[A](error: H2Error): F[A] =
-      state.get.map(s => s.draining.getOrElse(s.remoteHighestStream)).flatMap { i =>
-        // Last-ditch timeout in case TCP layer is stalled.
-        Temporal[F].timeout(
-          socket.write(Chunk.byteVector(H2Frame.toByteVector(error.toGoAway(i)))),
-          idleTimeout,
-        )
-      } >> state.update(_.copy(closed = true)) >>
-        H2Connection.KillWithoutMessage().raiseError
-
     // Reserved grants accept a fast peer reply; idle detection tracks only transmitted credit.
     def recordReadCredit(frames: Chunk[H2Frame]): F[Unit] =
       frames.traverse_ {
@@ -589,10 +602,7 @@ private[h2] class H2Connection[F[_]](
     val firstGoAway = chunk.collectFirst { case g: H2Frame.GoAway =>
       state.get.flatMap { s =>
         if (g.errorCode == H2Error.NoError.value && s.draining.contains(g.lastStreamId)) F.unit
-        else
-          mapRef.get.flatMap { m =>
-            m.values.toList.traverse_(connection => connection.receiveGoAway(g))
-          } >> state.update(s => s.copy(closed = true))
+        else closeWithGoAway(g)
       }
     }
 
@@ -829,7 +839,7 @@ private[h2] class H2Connection[F[_]](
       // Headers if not closed MUST
       case (
             c @ H2Frame.Continuation(id, true, _),
-            H2Connection.State(_, _, _, _, _, _, _, Some(headers), None, _, _, _, _, _, _),
+            H2Connection.State(_, _, _, _, _, _, _, Some(headers), None, _, _, _, _, _, _, _),
           ) =>
         if (headers.first.identifier == id) {
           if (
@@ -848,7 +858,7 @@ private[h2] class H2Connection[F[_]](
         }
       case (
             c @ H2Frame.Continuation(id, true, _),
-            H2Connection.State(_, _, _, _, _, _, _, None, Some(pushPromise), _, _, _, _, _, _),
+            H2Connection.State(_, _, _, _, _, _, _, None, Some(pushPromise), _, _, _, _, _, _, _),
           ) =>
         if (pushPromise.first.identifier == id) {
           if (
@@ -867,7 +877,7 @@ private[h2] class H2Connection[F[_]](
         }
       case (
             c @ H2Frame.Continuation(id, false, _),
-            H2Connection.State(_, _, _, _, _, _, _, None, Some(pushPromise), _, _, _, _, _, _),
+            H2Connection.State(_, _, _, _, _, _, _, None, Some(pushPromise), _, _, _, _, _, _, _),
           ) =>
         if (pushPromise.first.identifier != id) {
           logger.warn("Invalid Continuation - Protocol Error - Issuing GoAway") >>
@@ -883,7 +893,7 @@ private[h2] class H2Connection[F[_]](
 
       case (
             c @ H2Frame.Continuation(id, false, _),
-            H2Connection.State(_, _, _, _, _, _, _, Some(headers), None, _, _, _, _, _, _),
+            H2Connection.State(_, _, _, _, _, _, _, Some(headers), None, _, _, _, _, _, _, _),
           ) =>
         if (headers.first.identifier != id) {
           logger.warn("Invalid Continuation - Protocol Error - Issuing GoAway") >>
@@ -896,13 +906,13 @@ private[h2] class H2Connection[F[_]](
         } else {
           state.update(s => s.copy(headersInProgress = headers.addContinuation(c).some))
         }
-      case (f, H2Connection.State(_, _, _, _, _, _, _, Some(_), None, _, _, _, _, _, _)) =>
+      case (f, H2Connection.State(_, _, _, _, _, _, _, Some(_), None, _, _, _, _, _, _, _)) =>
         // Only Continuation Frames Are Valid While there is a value
         logger.warn(
           s"Continuation for headers in process, retrieved unexpected frame $f -  Protocol Error - Issuing GoAway"
         ) >>
           goAway(H2Error.ProtocolError)
-      case (f, H2Connection.State(_, _, _, _, _, _, _, None, Some(_), _, _, _, _, _, _)) =>
+      case (f, H2Connection.State(_, _, _, _, _, _, _, None, Some(_), _, _, _, _, _, _, _)) =>
         // Only Continuation Frames Are Valid While there is a value
         logger.warn(
           s"Continuation for push promise in process, retrieved unexpected frame $f -  Protocol Error - Issuing GoAway"
@@ -946,35 +956,37 @@ private[h2] class H2Connection[F[_]](
         goAway(H2Error.ProtocolError)
 
       case (settings @ H2Frame.Settings(0, false, _), _) =>
-        // Apply every occurrence in wire order; a later value cannot hide an overflowing window.
-        settings.list.traverse_ { setting =>
-          if (
-            connectionType == H2Connection.ConnectionType.Client &&
-            setting == H2Frame.Settings.SettingsEnablePush(true)
-          ) goAway(H2Error.ProtocolError)
-          else
-            for {
-              difference <- state.modify { s =>
-                val updated = H2Frame.Settings.updateSettings(
-                  settings.copy(list = List(setting)),
-                  s.remoteSettings,
-                )
-                (
-                  s.copy(remoteSettings = updated),
-                  updated.initialWindowSize.windowSize - s.remoteSettings.initialWindowSize.windowSize,
-                )
-              }
-              _ <- (state.get, mapRef.get).tupled
-                .flatMap { case (current, streams) =>
-                  current.pendingData.values.toList.traverse_(
-                    adjustPendingWindow(_, difference, goAway)
-                  ) >>
-                    streams.toList
-                      .filterNot { case (id, _) => current.pendingData.contains(id) }
-                      .traverse_ { case (_, stream) => stream.modifyWriteWindow(difference) }
+        streamRegistration.use { _ =>
+          // Apply every occurrence in wire order; a later value cannot hide an overflowing window.
+          settings.list.traverse_ { setting =>
+            if (
+              connectionType == H2Connection.ConnectionType.Client &&
+              setting == H2Frame.Settings.SettingsEnablePush(true)
+            ) goAway(H2Error.ProtocolError)
+            else
+              for {
+                difference <- state.modify { s =>
+                  val updated = H2Frame.Settings.updateSettings(
+                    settings.copy(list = List(setting)),
+                    s.remoteSettings,
+                  )
+                  (
+                    s.copy(remoteSettings = updated),
+                    updated.initialWindowSize.windowSize - s.remoteSettings.initialWindowSize.windowSize,
+                  )
                 }
-                .whenA(difference != 0)
-            } yield ()
+                _ <- (state.get, mapRef.get).tupled
+                  .flatMap { case (current, streams) =>
+                    current.pendingData.values.toList.traverse_(
+                      adjustPendingWindow(_, difference, goAway)
+                    ) >>
+                      streams.toList
+                        .filterNot { case (id, _) => current.pendingData.contains(id) }
+                        .traverse_ { case (_, stream) => stream.modifyWriteWindow(difference) }
+                  }
+                  .whenA(difference != 0)
+              } yield ()
+          }
         } >> controlQueue.offer(
           H2Write(
             settings.list
@@ -992,9 +1004,16 @@ private[h2] class H2Connection[F[_]](
         logger.warn("Received Settings Not Oriented at Identifier 0 - Issuing goAway") >>
           goAway(H2Error.ProtocolError)
       case (g @ H2Frame.GoAway(0, _, _, _), _) =>
-        mapRef.get.flatMap { m =>
-          m.values.toList.traverse_(connection => connection.receiveGoAway(g))
-        } >> state.update(_.copy(closed = true))
+        if (g.errorCode.toInt != H2Error.NoError.value) closeWithGoAway(g)
+        else
+          // The peer can still finish streams it accepted before graceful shutdown.
+          streamRegistration
+            .surround(state.update(_.copy(peerDraining = true)) >> mapRef.get)
+            .flatMap(
+              _.values.toList
+                .filter(stream => isLocalStreamId(stream.id) && stream.id > g.lastStreamId)
+                .traverse_(_.receiveGoAway(g))
+            )
       case (_: H2Frame.GoAway, _) =>
         goAway(H2Error.ProtocolError)
       case (H2Frame.Ping(0, false, bv), _) =>
@@ -1100,19 +1119,14 @@ private[h2] class H2Connection[F[_]](
             .traverse_(_.cancelTimeout) >>
             settingsAck.complete(Left(H2Connection.KillWithoutMessage())).void >>
             s.writeBlock.complete(Left(H2Connection.KillWithoutMessage())).void >>
-            mapRef.get.flatMap(
-              _.values.toList
-                .traverse_(_.receiveGoAway(H2Error.InternalError.toGoAway(s.remoteHighestStream)))
-            )
+            closeWithGoAway(H2Error.InternalError.toGoAway(s.remoteHighestStream))
         )
       )
       .guaranteeCase {
         case Outcome.Errored(e) =>
           logger.error(e)(s"ReadLoop has errored") >>
-            goAway(H2Error.InternalError).attempt.void >>
-            state.update(s => s.copy(closed = true))
-        case _ =>
-          state.update(s => s.copy(closed = true))
+            goAway(H2Error.InternalError).attempt.void
+        case _ => F.unit
       }
   }
 
@@ -1155,6 +1169,7 @@ private[h2] object H2Connection {
       goAwayWritten: Option[Deferred[F, Unit]] = None,
       pendingData: Map[Int, PendingData[F]] = Map.empty[Int, PendingData[F]],
       advertisedReadWindow: Long = 65535L,
+      peerDraining: Boolean = false,
   )
 
   final class ContinuationProgress[F[_], A](

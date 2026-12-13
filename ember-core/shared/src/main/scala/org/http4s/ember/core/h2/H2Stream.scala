@@ -495,10 +495,10 @@ private[h2] class H2Stream[F[_]: Temporal](
             }
           }
         case StreamState.HalfClosedRemote =>
-          withHpackErrorHandling(hpack.decodeHeadersAndDiscard(block)) >>
+          withHpackErrorHandling(hpack.discardHeaders(block)) >>
             rstStream(H2Error.StreamClosed)
         case StreamState.Closed =>
-          withHpackErrorHandling(hpack.decodeHeadersAndDiscard(block))
+          withHpackErrorHandling(hpack.discardHeaders(block))
         case StreamState.ReservedLocal =>
           goAway(H2Error.ProtocolError)
       }
@@ -635,34 +635,31 @@ private[h2] class H2Stream[F[_]: Temporal](
       case H2Connection.ConnectionType.Server => id % 2 == 0
     }
     val outgoing = if (local || error == H2Error.NoError) enqueue else control.getOrElse(enqueue)
-    state
-      .modify {
-        case s if s.state == StreamState.Closed => (s, None)
-        case s => (s.copy(state = StreamState.Closed), Some(s))
+    state.flatModifyFull { (poll, s) =>
+      if (s.state == StreamState.Closed) (s, Applicative[F].unit)
+      else {
+        val send = outgoing
+          .offer(H2Write(state.get.map { current =>
+            if (current.pushSuppressed) Chunk.empty[H2Frame]
+            else Chunk.singleton[H2Frame](rst)
+          }))
+          .unlessA(local && s.state == StreamState.Idle)
+        // Notify the connection and peer even if refunding unread bytes fails.
+        val close = discardPendingData.whenA(error != H2Error.NoError) >>
+          cancelBody(s, s"Sending RstStream, cancelling: $rst").attempt
+            .flatTap(_ => poll(send))
+            .rethrow
+        (s.copy(state = StreamState.Closed), close.guarantee(onClosed >> signalCancellation))
       }
-      .flatMap {
-        case Some(s) =>
-          discardPendingData.whenA(error != H2Error.NoError) >>
-            cancelBody(s, s"Sending RstStream, cancelling: $rst") >>
-            onClosed >>
-            Temporal[F].guarantee(
-              outgoing
-                .offer(H2Write(state.get.map { current =>
-                  if (current.pushSuppressed) Chunk.empty[H2Frame]
-                  else Chunk.singleton[H2Frame](rst)
-                }))
-                .unlessA(local && s.state == StreamState.Idle),
-              signalCancellation,
-            )
-        case None => Applicative[F].unit
-      }
+    }
   }
 
   // Broadcast Frame
   // Will eventually allow us to know we can retry if we are above the processed window declared
   def receiveGoAway(goAway: H2Frame.GoAway): F[Unit] =
     discardPendingData >> state.modify(s => (s.copy(state = StreamState.Closed), s)).flatMap { s =>
-      (cancelBody(s, s"Received GoAway, cancelling: $goAway") >> onClosed >> signalCancellation)
+      cancelBody(s, s"Received GoAway, cancelling: $goAway")
+        .guarantee(onClosed >> signalCancellation)
         .whenA(s.state != StreamState.Closed)
     }
 
@@ -677,7 +674,8 @@ private[h2] class H2Stream[F[_]: Temporal](
         case Left(_) => goAway(H2Error.ProtocolError)
         case Right(Some(s)) =>
           discardPendingData >>
-            cancelBody(s, s"Received RstStream, cancelling: $rst") >> onClosed >> signalCancellation
+            cancelBody(s, s"Received RstStream, cancelling: $rst")
+              .guarantee(onClosed >> signalCancellation)
         case Right(None) => discardPendingData >> signalCancellation
       }
 

@@ -13,10 +13,10 @@ ThisBuild / version := {
   val sha = git.gitHeadCommit.value.getOrElse(sys.error("Fork builds require a Git checkout"))
   val dirty =
     if (git.gitUncommittedChanges.value) s"-${java.time.Instant.now().getEpochSecond}" else ""
-  s"${tlBaseVersion.value}.38-momo-${sha.take(12)}$dirty-SNAPSHOT"
+  s"${tlBaseVersion.value}.39-momo-${sha.take(12)}$dirty-SNAPSHOT"
 }
 ThisBuild / isSnapshot := true
-ThisBuild / tlMimaPreviousVersions += "0.23.38"
+ThisBuild / tlMimaPreviousVersions += "0.23.39"
 ThisBuild / developers += tlGitHubDev("rossabaker", "Ross A. Baker")
 
 ThisBuild / tlCiReleaseBranches := Seq("series/0.23")
@@ -29,8 +29,9 @@ ThisBuild / Test / scalafixConfig := Some(file(".scalafix.test.conf"))
 ThisBuild / githubWorkflowJobSetup ~= { steps =>
   Seq(
     WorkflowStep.Use(
-      UseRef.Public("cachix", "install-nix-action", "v27"),
-      name = Some("Install Nix"),
+      UseRef
+        .Public("samueldr", "lix-gha-installer-action", "a0fee77b2a98bb7c5c0ed7ae6d6ad4903dbdad0d"),
+      name = Some("Install Lix"),
     )
   ) ++ steps
 }
@@ -648,6 +649,50 @@ lazy val emberCore = libraryCrossProject("ember-core", CrossType.Full)
       ProblemFilters.exclude[DirectMissingMethodProblem](
         "org.http4s.ember.core.h2.H2Connection#ContinuationProgress.this"
       ),
+      // 0.23.39 moved connection credit into a private[h2] helper. This fork
+      // reserves credit atomically in H2Connection.State with the pending DATA.
+      ProblemFilters.exclude[MissingClassProblem](
+        "org.http4s.ember.core.h2.H2Connection$WriteWindow"
+      ),
+      ProblemFilters.exclude[MissingClassProblem](
+        "org.http4s.ember.core.h2.H2Connection$WriteWindow$"
+      ),
+      ProblemFilters.exclude[DirectMissingMethodProblem](
+        "org.http4s.ember.core.h2.H2Connection#State.writeWindow"
+      ),
+      ProblemFilters.exclude[DirectMissingMethodProblem](
+        "org.http4s.ember.core.h2.H2Connection#State.writeBlock"
+      ),
+      ProblemFilters.exclude[IncompatibleMethTypeProblem](
+        "org.http4s.ember.core.h2.H2Connection#State.copy"
+      ),
+      ProblemFilters.exclude[IncompatibleResultTypeProblem](
+        "org.http4s.ember.core.h2.H2Connection#State.copy$default$3"
+      ),
+      ProblemFilters.exclude[IncompatibleResultTypeProblem](
+        "org.http4s.ember.core.h2.H2Connection#State.copy$default$5"
+      ),
+      ProblemFilters.exclude[IncompatibleResultTypeProblem](
+        "org.http4s.ember.core.h2.H2Connection#State.copy$default$6"
+      ),
+      ProblemFilters.exclude[IncompatibleResultTypeProblem](
+        "org.http4s.ember.core.h2.H2Connection#State.copy$default$7"
+      ),
+      ProblemFilters.exclude[IncompatibleResultTypeProblem](
+        "org.http4s.ember.core.h2.H2Connection#State.copy$default$9"
+      ),
+      ProblemFilters.exclude[IncompatibleMethTypeProblem](
+        "org.http4s.ember.core.h2.H2Connection#State.this"
+      ),
+      ProblemFilters.exclude[IncompatibleMethTypeProblem](
+        "org.http4s.ember.core.h2.H2Connection#State.apply"
+      ),
+      ProblemFilters.exclude[DirectMissingMethodProblem](
+        "org.http4s.ember.core.h2.H2Connection#State.copy$default$10"
+      ),
+      ProblemFilters.exclude[DirectMissingMethodProblem](
+        "org.http4s.ember.core.h2.H2Connection#State.copy$default$11"
+      ),
     ) ++ {
       if (tlIsScala3.value)
         Seq(
@@ -671,6 +716,27 @@ lazy val emberCore = libraryCrossProject("ember-core", CrossType.Full)
           ),
           ProblemFilters.exclude[DirectMissingMethodProblem](
             "org.http4s.ember.core.h2.H2Keys.H2cUpgrade"
+          ),
+          ProblemFilters.exclude[IncompatibleResultTypeProblem](
+            "org.http4s.ember.core.h2.H2Connection#State._3"
+          ),
+          ProblemFilters.exclude[IncompatibleResultTypeProblem](
+            "org.http4s.ember.core.h2.H2Connection#State._5"
+          ),
+          ProblemFilters.exclude[IncompatibleResultTypeProblem](
+            "org.http4s.ember.core.h2.H2Connection#State._6"
+          ),
+          ProblemFilters.exclude[IncompatibleResultTypeProblem](
+            "org.http4s.ember.core.h2.H2Connection#State._7"
+          ),
+          ProblemFilters.exclude[IncompatibleResultTypeProblem](
+            "org.http4s.ember.core.h2.H2Connection#State._9"
+          ),
+          ProblemFilters.exclude[DirectMissingMethodProblem](
+            "org.http4s.ember.core.h2.H2Connection#State._10"
+          ),
+          ProblemFilters.exclude[DirectMissingMethodProblem](
+            "org.http4s.ember.core.h2.H2Connection#State._11"
           ),
         )
       else Seq.empty
@@ -738,7 +804,8 @@ lazy val emberServer = libraryCrossProject("ember-server")
   .jvmSettings(
     libraryDependencies ++= Seq(
       log4catsSlf4j,
-      javaWebSocket % Test,
+      // Exclude a mismatching slf4j version so logs are printed in tests
+      (javaWebSocket % Test).exclude("org.slf4j", "slf4j-api"),
       jnrUnixSocket % Test, // Necessary for jdk < 16
     )
   )

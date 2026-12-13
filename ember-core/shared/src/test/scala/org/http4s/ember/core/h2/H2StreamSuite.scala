@@ -106,6 +106,21 @@ class H2StreamSuite extends Http4sSuite {
       )
     } yield (stream, outgoing)
 
+  private def closeTwice(name: String)(close: H2Stream[IO] => IO[Unit]): Unit =
+    test(s"$name runs onClosed only on the first close") {
+      for {
+        closed <- Ref[IO].of(0)
+        sq <- streamAndQueue(defaultSettings, onClosed = closed.update(_ + 1))
+        (stream, _) = sq
+        _ <- close(stream).replicateA_(2)
+        count <- closed.get
+      } yield assertEquals(count, 1)
+    }
+
+  closeTwice("receiveRstStream")(_.receiveRstStream(H2Frame.RstStream(1, H2Error.Cancel.value)))
+  closeTwice("rstStream")(_.rstStream(H2Error.Cancel))
+  closeTwice("receiveGoAway")(_.receiveGoAway(H2Frame.GoAway(0, 1, H2Error.NoError.value, None)))
+
   test("RST_STREAM bypasses a full DATA queue and notifies cancellation") {
     for {
       outgoing <- Queue.bounded[IO, H2Write[IO]](1)
@@ -771,8 +786,8 @@ class H2StreamSuite extends Http4sSuite {
             def updateEncoderTableSize(size: Int): IO[Unit] = delegate.updateEncoderTableSize(size)
             def decodeHeaders(bytes: ByteVector): IO[List[(String, String)]] =
               entered.complete(()).void >> resume.get >> delegate.decodeHeaders(bytes)
-            def decodeHeadersAndDiscard(bytes: ByteVector): IO[Unit] =
-              delegate.decodeHeadersAndDiscard(bytes)
+            def discardHeaders(bytes: ByteVector): IO[Unit] =
+              delegate.discardHeaders(bytes)
           }
           closed <- Ref[IO].of(0)
           sq <- streamAndQueue(
@@ -1210,6 +1225,30 @@ class H2StreamSuite extends Http4sSuite {
 
   private def rstCodes(outgoing: Queue[IO, H2Write[IO]]): IO[List[Int]] =
     drainFrames(outgoing).map(_.collect { case H2Frame.RstStream(_, code) => code.toInt }.toList)
+
+  test("onClosed runs and the reset is sent when cleanup fails during close") {
+    for {
+      closed <- Ref[IO].of(0)
+      failure = new RuntimeException("credit failed")
+      pair <- streamAndQueue(
+        defaultSettings,
+        creditConnection = _ => IO.raiseError(failure),
+        onClosed = closed.update(_ + 1),
+      )
+      (stream, outgoing) = pair
+      _ <- stream.state.get.flatMap(_.request.complete(Right(Request[fs2.Pure]())))
+      _ <- stream.receiveData(H2Frame.Data(1, ByteVector.fill(10)(0), None, false))
+      result <- stream.rstStream(H2Error.Cancel).attempt
+      _ <- stream.awaitCancellation
+      _ <- stream.rstStream(H2Error.Cancel)
+      count <- closed.get
+      codes <- rstCodes(outgoing)
+    } yield {
+      assertEquals(result, Left(failure))
+      assertEquals(count, 1)
+      assertEquals(codes, List(H2Error.Cancel.value))
+    }
+  }
 
   test("finish does not reset a stream the peer has already closed") {
     for {

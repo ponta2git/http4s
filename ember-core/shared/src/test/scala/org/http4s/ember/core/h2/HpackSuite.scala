@@ -72,8 +72,8 @@ class HpackSuite extends Http4sSuite {
       hpack <- Hpack.create[IO](65635)
       first <- hpack.encodeHeaders(NonEmptyList.one(("x-dynamic", "value", false)))
       second <- hpack.encodeHeaders(NonEmptyList.one(("x-dynamic", "value", false)))
-      _ <- hpack.decodeHeadersAndDiscard(ByteVector.empty)
-      _ <- hpack.decodeHeadersAndDiscard(first)
+      _ <- hpack.discardHeaders(ByteVector.empty)
+      _ <- hpack.discardHeaders(first)
       decoded <- hpack.decodeHeaders(second)
     } yield assertEquals(decoded, List(("x-dynamic", "value")))
   }

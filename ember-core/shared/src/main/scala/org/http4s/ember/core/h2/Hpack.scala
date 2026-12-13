@@ -39,7 +39,7 @@ private[h2] trait Hpack[F[_]] {
   def decodeHeaders(bv: ByteVector): F[List[(String, String)]]
 
   /** Advances HPACK decoder state without materializing a field list. */
-  def decodeHeadersAndDiscard(bv: ByteVector): F[Unit]
+  def discardHeaders(bv: ByteVector): F[Unit]
 }
 
 private[h2] object Hpack extends HpackPlatform {
@@ -110,8 +110,8 @@ private[h2] object Hpack extends HpackPlatform {
       }
     def decodeHeaders(bv: ByteVector): F[List[(String, String)]] =
       decodeLock.lock.surround(Hpack.decodeHeaders[F](tDecoder, bv, maxHeaderListSize))
-    def decodeHeadersAndDiscard(bv: ByteVector): F[Unit] =
-      decodeLock.lock.surround(Hpack.decodeHeadersAndDiscard[F](tDecoder, bv, maxHeaderListSize))
+    def discardHeaders(bv: ByteVector): F[Unit] =
+      decodeLock.lock.surround(Hpack.discardHeaders[F](tDecoder, bv, maxHeaderListSize))
 
   }
 
@@ -133,7 +133,7 @@ private[h2] object Hpack extends HpackPlatform {
     decoded
   }
 
-  def decodeHeadersAndDiscard[F[_]: Sync](
+  def discardHeaders[F[_]: Sync](
       tDecoder: Decoder,
       bv: ByteVector,
       maxHeaderListSize: Long,

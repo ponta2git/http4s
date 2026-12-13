@@ -183,6 +183,7 @@ private[ember] object H2Server {
       )
       settingsAck <- Deferred[F, Either[Throwable, H2Frame.Settings.ConnectionSettings]]
       streamCreationLock <- Semaphore[F](1)
+      registration <- Semaphore[F](1)
       // data <- Resource.eval(cats.effect.std.Queue.unbounded[F, Frame.Data])
       created <- cats.effect.std.Queue.unbounded[F, Int]
       closed <- cats.effect.std.Queue.unbounded[F, Int]
@@ -200,6 +201,7 @@ private[ember] object H2Server {
       closed,
       hpack,
       streamCreationLock.permit,
+      registration.permit,
       settingsAck,
       ByteVector.empty,
       socket,
@@ -212,12 +214,14 @@ private[ember] object H2Server {
         .fromQueueUnterminated(h2.closedStreams)
         .map(i =>
           Stream.eval(
-            // Max Time After Close We Will Still Accept Messages
-            (Temporal[F].sleep(1.seconds) >>
-              h2.mapRef.update(m => m - i)).timeout(15.seconds).attempt.start
+            // Streams are cleaned up slowly to prevent rapid reset attacks
+            (Temporal[F].sleep(1.seconds) >> h2.mapRef.update(m => m - i))
+              .timeout(15.seconds)
+              .attempt
+              .void
           )
         )
-        .parJoin(localSettings.maxConcurrentStreams.maxConcurrency)
+        .parJoinUnbounded
         .compile
         .drain
 
